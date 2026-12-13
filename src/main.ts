@@ -388,6 +388,17 @@ editor.dom.addEventListener(
   true,
 );
 editor.dom.addEventListener('focusout', () => pages.reading());
+// Find can select preview text without moving focus out of CodeMirror.
+// Its next layout pass would then put the browser selection back at the
+// editing caret. Give the preview focus without moving the matched page.
+document.addEventListener('selectionchange', () => {
+  if (document.activeElement !== editor.contentDOM) return;
+  const selection = getSelection();
+  const preview = $('pages');
+  if (selection && !selection.isCollapsed && preview.contains(selection.anchorNode) && preview.contains(selection.focusNode)) {
+    preview.focus({ preventScroll: true });
+  }
+});
 editor.dom.addEventListener('beforeinput', (e) => (inputStart ??= e.timeStamp), true);
 editor.dom.addEventListener('keyup', () => (inputStart = null), true);
 await workerImages.show(images);

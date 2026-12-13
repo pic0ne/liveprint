@@ -91,6 +91,25 @@ for (const name of args.browser ? [args.browser] : Object.keys(BROWSERS)) {
     );
     check('copying it gives the word', copied === selected, { copied, selected });
 
+    // A browser search can select text outside a still-focused editor.
+    // Reproduce that handoff, then make CodeMirror sync its DOM selection.
+    await word.evaluate((span) => {
+      document.querySelector('.cm-content').cmTile.view.focus();
+      const range = document.createRange();
+      range.selectNodeContents(span.firstChild);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    });
+    await page.waitForFunction(() => document.activeElement !== document.querySelector('.cm-content'));
+    const retained = await word.evaluate((span) => {
+      const editor = document.querySelector('.cm-content').cmTile.view;
+      editor.dispatch({});
+      const selection = getSelection();
+      return !selection.isCollapsed && selection.anchorNode === span.firstChild &&
+        selection.getRangeAt(0).toString() === span.textContent;
+    });
+    check('a preview selection made from the editor survives an editor layout update', retained);
+
     await page.locator('#settings > button').click();
     await page.locator('input[name=theme][value=paper]').check();
     await page.waitForFunction(() => __pages.theme === 'paper' && __pages.final, null, { timeout: 30_000 }).catch(() => {});

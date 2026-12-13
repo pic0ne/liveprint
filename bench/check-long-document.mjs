@@ -107,6 +107,8 @@ export async function checkLongDocument({ page, pick, nameIs, done, click, cm, d
   await distant.waitFor({ state: 'attached' });
   assert.notEqual(await layer.getAttribute('data-estimated'), null);
   await distant.evaluate((span) => {
+    // Find can start while the editor is still focused and awaiting layout.
+    document.querySelector('.cm-content').cmTile.view.focus();
     const start = span.textContent.indexOf('spotted');
     const range = document.createRange();
     range.setStart(span.firstChild, start);
