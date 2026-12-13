@@ -16,7 +16,7 @@ await page.send('Page.enable');
 await page.send('Emulation.setDeviceMetricsOverride', { width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
 await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
 await page.send('Page.addScriptToEvaluateOnNewDocument', {
-  source: `window.Worker = class extends Worker { constructor(...a) { super(...a); window.__worker = this; } };`,
+  source: `window.Worker = class extends Worker { constructor(...a) { super(...a); if (a[1]?.name === 'liveprint-compiler') window.__worker = this; } };`,
 });
 await page.send('Page.navigate', { url });
 await until('every page drawn', () => evaluate(`(() => { const c = [...document.querySelectorAll('#pages canvas')]; return c.length > 1 && c.every((x) => x.width > 0); })()`), 600);

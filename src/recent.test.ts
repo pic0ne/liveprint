@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { editedWhen, type KeptDoc, listRecent, previewLine } from './recent';
+import { copyName, editedWhen, type KeptDoc, listRecent, previewLine } from './recent';
 import type { DocId } from './restore';
 
 test.each([
@@ -72,4 +72,11 @@ test('the list is the other documents, newest first, without this tab’s own or
     { id: 'held', name: 'notes.md', keptAt: 500, preview: 'Elsewhere', elsewhere: true },
     { id: 'old', name: 'Untitled.md', keptAt: 100, preview: 'Old', elsewhere: false },
   ]);
+});
+test('repeat conversions get distinct names, including case and Unicode-equivalent filenames', () => {
+  expect(copyName('July orders.md', ['March.md'])).toBe('July orders.md');
+  expect(copyName('Café.md', ['CAFE\u0301.md', 'Café-2.MD', 'notes'])).toBe('Café-3.md');
+  const long = copyName('頁'.repeat(240) + '.md', []);
+  expect(new TextEncoder().encode(long).length).toBeLessThan(256);
+  expect(long).not.toContain('�');
 });

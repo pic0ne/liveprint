@@ -1,18 +1,22 @@
 import { CompileFormatEnum, createTypstFontBuilder, type IncrementalServer, type TypstCompiler } from '@myriaddreamin/typst.ts/compiler';
 import compilerWasm from '@myriaddreamin/typst-ts-web-compiler/wasm?url';
-import type { MathCall } from '../convert/toTypst';
+import type { FrontMatter, MathCall } from '../convert/toTypst';
 import type { Prelude } from '../customTheme';
 import { type ImagePath, isLogoPath } from '../images';
-import { type Advance, fitRuns } from '../linking/edges';
+import { editablePdf } from '../interop/pdf/attachment';
+import { printImage } from '../jpeg';
+import { type Advance, type Fitter, fitRuns } from '../linking/edges';
 import { type ImageBox, type ImageMark, imageBoxes } from '../linking/imageBoxes';
-import { type Bytes, type CustomRequest, type FromWorker, type LinkRequest, type Rev, type Start, type ThemeFailure, type ToWorker } from '../protocol';
+import { type Bytes, type CustomRequest, type FromWorker, type LinkRequest, type PdfRequest, type RetryFonts, type Rev, type Start, type ThemeFailure, type ToWorker } from '../protocol';
 import { type PageSettings, sameSettings, type ThemeId } from '../settings';
 import { compileMarkdown, type Diagnostic } from '../typst/compileMarkdown';
 import { createCompiler, MAIN_PATH, mainSource } from '../typst/compiler';
 import { FONT_FILES, PACKAGE_FILES } from '../typst/files';
+import { scriptFallback, type ScriptFace } from '../typst/scripts';
 import { type CustomSource, preludeError, preludeFor, themeOf } from '../typst/themes';
 import { measureFaces } from './advances';
 import { FontFiles } from './fonts';
+import { scriptFonts as selectFonts, scriptMatch } from './scriptFonts';
 import { Linker, sourceAt, spotOf } from './linker';
 import { type Edit, type ImageUpdate, Mailbox } from './mailbox';
 import { drawSvgFrom, PageRaster, svgLongSide } from './raster';
@@ -114,7 +118,21 @@ let custom: Prelude | null = null;
 const customSource = (): CustomSource | null => custom && { source: custom.text, logo: [...available].find(isLogoPath) ?? null };
 
 /** Fits runs in the faces the theme sets text in that the browser could load. */
-const fitterFor = (theme: ThemeId) => fitRuns(themeOf(theme).text.flatMap((path) => (faces.has(path) ? [{ path, advance: faces.get(path)! }] : [])));
+function fitterFor(theme: ThemeId, scripts: ScriptFace[]): Fitter {
+  const measured = themeOf(theme).text.flatMap((path) => (faces.has(path) ? [{ path, advance: faces.get(path)! }] : []));
+  const fit = fitRuns(measured);
+  // Paper also uses New CM Math for upright prose when the browser rejects its text face. In Book and Modern
+  // it only sets formulas. Fitting a justified line to that face by width can put the selection a whole letter off.
+  const prose = fitRuns(measured.filter(({ path }) => path !== 'fonts/NewCMMath-Regular.otf'));
+  const extra = scripts.flatMap((face) => faces.has(face.path) ? [{
+    match: scriptMatch(face, fonts), fit: fitRuns([{ path: face.path, advance: faces.get(face.path)! }]),
+  }] : []);
+  return (run) => {
+    const script = extra.find(({ match }) => match(run.text));
+    if (script) return script.fit(run);
+    return (theme !== 'paper' && theme !== 'custom' && /\p{L}{3,}\s+\p{L}{3,}/u.test(run.text) ? prose : fit)(run);
+  };
+}
 
 function addFaces(paths: string[], advances: (Advance | null)[]): void {
   paths.forEach((path, i) => {
@@ -128,12 +146,43 @@ interface Compiled {
   rev: Rev;
   settings: PageSettings;
   images: ImagePath[];
+  hasTables?: boolean;
   mathErrors: string[];
+  scriptFonts?: string[];
+  language?: string;
+  fontNotice?: string;
+  canRetryFonts?: boolean;
   convertMs: number;
   compileMs: number;
 }
 /** The compile whose document the raster holds. */
 let shown: Compiled | null = null;
+/** Only a successful, current compile can be exported. This source never crosses into a preview message. */
+let printable: string | null = null;
+
+// Keep editing while the first script font downloads. Never put an old edit back into the mailbox.
+let latestEdit: Edit | undefined;
+const pendingScripts = new Set<string>();
+const failedScripts = new Set<string>();
+let wantedScripts = new Set<string>();
+function loadScripts(scripts: ScriptFace[]): void {
+  wantedScripts = new Set(scripts.map(({ path }) => path));
+  const needed = scripts.filter(({ path }) => !fonts.has([path]) && !pendingScripts.has(path) && !failedScripts.has(path));
+  if (!needed.length) return;
+  void Promise.all(needed.map(async ({ path }) => {
+    pendingScripts.add(path);
+    try { await fonts.load([path]); }
+    catch { failedScripts.add(path); }
+    finally { pendingScripts.delete(path); }
+  })).then(() => {
+    if (latestEdit && needed.some(({ path }) => wantedScripts.has(path))) mailbox.receive(latestEdit);
+  });
+}
+function retryFonts(): void {
+  if (!failedScripts.size) return;
+  failedScripts.clear();
+  if (latestEdit) mailbox.receive(latestEdit);
+}
 
 /** Draws the next batch. A background batch whose pages all kept their cache key is not posted, unless it was the last. */
 async function drawNext(compiled: Compiled, background: boolean): Promise<void> {
@@ -147,7 +196,7 @@ async function installFonts(): Promise<void> {
   const paths = fonts.paths;
   const added = paths.filter((path) => !installed.has(path));
   const builder = createTypstFontBuilder();
-  await builder.init({ getModule: () => compilerWasm });
+  await builder.init({ getModule: () => ({ module_or_path: compilerWasm }) });
   for (const bytes of fonts.bytes(paths)) await builder.addFontData(bytes);
   const [measured] = await Promise.all([
     measureFaces(fonts.bytes(added), self.fonts),
@@ -235,8 +284,22 @@ const diagnosticText = ({ package: pkg, path, range, severity, message }: Diagno
 async function compileEdit({ rev, markdown }: Edit): Promise<void> {
   const settings = applied!;
   const theme = customSource();
+  printable = null;
+  let latest = '';
   try {
-    const { converted, result, diagnostics = [], convertMs, compileMs } = await compileMarkdown(markdown, (front) => preludeFor(settings, front, theme), available, rejected, (source) => {
+    let scripts: ScriptFace[] = [], ready: ScriptFace[] = [];
+    let prelude: string | undefined;
+    const prepare = (front: FrontMatter | null) => {
+      if (prelude !== undefined) return prelude;
+      scripts = selectFonts(markdown, front?.language, fonts, failedScripts);
+      loadScripts(scripts);
+      ready = scripts.filter(({ path }) => fonts.has([path]));
+      prelude = preludeFor(settings, front, theme) + scriptFallback(settings.theme, ready);
+      return prelude;
+    };
+    const { converted, result, diagnostics = [], convertMs, compileMs } = await compileMarkdown(markdown, prepare, available, rejected, async (source) => {
+      if (ready.some(({ path }) => !installed.has(path))) await installFonts();
+      latest = source;
       compiler.addSource(MAIN_PATH, source);
       return compiler.compile({ mainFilePath: MAIN_PATH, incrementalServer: server, diagnostics: 'full' });
     });
@@ -246,9 +309,17 @@ async function compileEdit({ rev, markdown }: Edit): Promise<void> {
     }
     raster.merge(result);
     const { shownImages } = converted;
-    linker.setDocument(converted.pieces, fitterFor(settings.theme), async () => (shownImages.length > 0 ? imageBoxes(await queryMarks(), shownImages) : []));
+    linker.setDocument(converted.pieces, fitterFor(settings.theme, ready), async () => (shownImages.length > 0 ? imageBoxes(await queryMarks(), shownImages) : []));
     const mathErrors = converted.typedMath.map((call) => rejected.get(call)!);
-    shown = { rev, settings, images: converted.images, mathErrors, convertMs, compileMs };
+    const missing = scripts.filter((face) => !ready.includes(face));
+    const names = missing.map(({ script }) => script).join(', ');
+    const fontNotice = !names ? undefined : missing.some(({ path }) => pendingScripts.has(path))
+      ? `Loading fonts for ${names}…` : `Some characters may be missing. Connect once to load fonts for ${names}.`;
+    const scriptFonts = ready.length ? ready.map((item) => item.path) : undefined;
+    const canRetryFonts = missing.some(({ path }) => failedScripts.has(path));
+    shown = { rev, settings, images: converted.images, hasTables: converted.hasTables, mathErrors, convertMs, compileMs,
+      language: converted.frontMatter?.language, scriptFonts, fontNotice, canRetryFonts };
+    printable = latest;
     await drawNext(shown, false);
   } catch (error) {
     post({ kind: 'failed', rev, diagnostics: [errorText(error)] });
@@ -266,24 +337,42 @@ const queryMarks = () =>
     return world.query<ImageMark[]>({ selector: '<liveprint-image>', field: 'value' });
   });
 
-async function compilePdf(rev: Rev): Promise<void> {
+async function compilePdf({ id, rev, settings, attachment, allowMissingFonts }: PdfRequest): Promise<void> {
   try {
+    if (!printable || !shown || rev !== shown.rev || !sameSettings(settings, shown.settings)) {
+      throw new Error('The preview changed or is still loading. Download again when it is ready.');
+    }
+    if (shown.fontNotice && !allowMissingFonts) throw new Error(shown.fontNotice + ' Try downloading again after the preview updates.');
+    if (attachment) {
+      const bytes = await editablePdf(compiler, printable, attachment);
+      post({ kind: 'pdf', id, rev, bytes }, [bytes.buffer]);
+      return;
+    }
     const { result, diagnostics = [] } = await compiler.compile({
       mainFilePath: MAIN_PATH,
       format: CompileFormatEnum.pdf,
       diagnostics: 'unix',
     });
-    if (result) post({ kind: 'pdf', rev, bytes: owned(result) }, [result.buffer]);
-    else post({ kind: 'failed', rev, diagnostics });
+    if (result) post({ kind: 'pdf', id, rev, bytes: owned(result) }, [result.buffer]);
+    else throw new Error(diagnostics[0] ?? 'The PDF did not compile.');
   } catch (error) {
-    post({ kind: 'failed', rev, diagnostics: [errorText(error)] });
+    post({ kind: 'pdfFailed', id, rev, message: errorText(error) });
   }
 }
 
+function postText(): boolean {
+  const pages = linker.textChanges();
+  if (!pages.length) return false;
+  post({ kind: 'text', pages });
+  return true;
+}
+
 async function rasterNext(): Promise<boolean> {
-  if (!shown || raster.final) return false;
+  if (!shown) return false;
   try {
+    if (raster.final) return postText();
     await drawNext(shown, true);
+    postText();
     return true;
   } catch (error) {
     // Stop the background pass instead of retrying the same page forever; the next compile or view restarts it.
@@ -293,8 +382,9 @@ async function rasterNext(): Promise<boolean> {
 }
 
 /** Answers from the document on screen. Before the first compile, or if reading the text layer fails, there is nothing to link. */
-async function answerLink(request: LinkRequest): Promise<void> {
-  const linked = shown ? await linker.linked().catch(() => null) : null;
+async function answerLink(request: LinkRequest, shouldDefer: () => Promise<boolean>): Promise<void | 'defer'> {
+  const linked = shown ? await linker.linked(shouldDefer).catch(() => null) : null;
+  if (linked === undefined) return 'defer';
   switch (request.kind) {
     case 'source':
       post({ kind: 'sourced', id: request.id, offset: linked ? sourceAt(linked, request.page, request.fx, request.fy) : null });
@@ -306,9 +396,10 @@ async function answerLink(request: LinkRequest): Promise<void> {
       post({ kind: 'runs', id: request.id, pages: linked?.pages ?? [] });
       break;
   }
-  const text = linked ? linker.textChanges(linked) : [];
-  if (text.length > 0) post({ kind: 'text', pages: text });
-  if (linked) askSharperSvgs(linked.images);
+  if (linked) {
+    postText();
+    askSharperSvgs(linked.images);
+  }
 }
 
 /**
@@ -327,7 +418,7 @@ function askSharperSvgs(boxes: ImageBox[]): void {
 function applyImages(updates: ImageUpdate[]): void {
   for (const { path, bytes, drawn } of updates) {
     if (bytes) {
-      compiler.mapShadow(`/images/${path}`, bytes);
+      compiler.mapShadow(`/images/${path}`, printImage(bytes));
       available.add(path);
     } else {
       compiler.unmapShadow(`/images/${path}`);
@@ -342,16 +433,22 @@ const mailbox = new Mailbox({
   custom: applyCustom,
   images: applyImages,
   edit: compileEdit,
-  view: (view) => raster.setView(view),
+  view: (view) => {
+    raster.setView(view);
+    linker.visible = view.visible;
+  },
   pdf: compilePdf,
   link: answerLink,
   raster: rasterNext,
   yieldToInbox,
 });
-self.onmessage = ({ data }: MessageEvent<Start | ToWorker>) => {
+self.onmessage = ({ data }: MessageEvent<Start | RetryFonts | ToWorker>) => {
   if (data.kind === 'start') return started(new URL(data.publicUrl));
+  if (data.kind === 'retryFonts') return retryFonts();
   // A theme's fonts start downloading when it is chosen, even while the worker boots or compiles.
   if (data.kind === 'settings') fonts.load(themeOf(data.settings.theme).fonts).catch(() => {});
+  if (data.kind === 'opening') latestEdit = undefined;
+  if (data.kind === 'edit') latestEdit = data;
   mailbox.receive(data);
 };
 

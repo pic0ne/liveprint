@@ -16,7 +16,8 @@ beforeAll(async () => {
   compiler = await nodeCompiler();
   renderer = createTypstRenderer();
   const require = createRequire(import.meta.url);
-  await renderer.init({ getModule: () => readFileSync(require.resolve('@myriaddreamin/typst-ts-renderer/wasm')) });
+  const wasm = readFileSync(require.resolve('@myriaddreamin/typst-ts-renderer/wasm'));
+  await renderer.init({ getModule: () => ({ module_or_path: wasm }) });
 });
 
 const sample = repoText('src/sample.md');

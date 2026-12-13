@@ -44,6 +44,7 @@ const WATCH_WORKER = `
   window.Worker = class extends Worker {
     constructor(...args) {
       super(...args);
+      if (args[1]?.name !== 'liveprint-compiler') return;
       window.__worker = this;
       this.addEventListener('message', ({ data }) => {
         if (data.kind === 'located') __located++;
@@ -67,7 +68,7 @@ const WATCH_WORKER = `
           }
           return { index, width: bitmap.width, height: bitmap.height, found };
         });
-        __frames.push({ rev: data.rev, final: data.final, images: data.images, pages });
+        __frames.push({ rev: data.rev, final: data.final, images: data.images, settings: data.settings, pages });
       });
       const post = this.postMessage.bind(this);
       this.postMessage = (message, transfer) => {
@@ -257,14 +258,15 @@ await settled();
 first = await firstFrame();
 check('and show in their own colour', first?.page.found.cyan?.count > 0 && first.page.found.magenta?.count > 0, first?.page.found);
 
-const pdf = await evaluate(`new Promise((resolve) => {
+const pdf = await evaluate(`new Promise((resolve, reject) => {
   const on = ({ data }) => {
+    if (data.kind === 'pdfFailed') return reject(new Error(data.message));
     if (data.kind !== 'pdf') return;
     __worker.removeEventListener('message', on);
     resolve(new TextDecoder('latin1').decode(data.bytes));
   };
   __worker.addEventListener('message', on);
-  __worker.postMessage({ kind: 'pdf', rev: __sent });
+  __worker.postMessage({ kind: 'pdf', id: 1, rev: __sent, settings: __frames.at(-1).settings });
 })`);
 const pictures = [...pdf.matchAll(/\/Subtype\s*\/Image[^]*?\/Width\s+(\d+)[^]*?\/Height\s+(\d+)|\/Width\s+(\d+)[^]*?\/Height\s+(\d+)[^]*?\/Subtype\s*\/Image/g)].map((m) => `${m[1] ?? m[3]}x${m[2] ?? m[4]}`);
 // Each canvas-made PNG has an alpha channel, which the PDF keeps as a soft mask image of the same size.
@@ -314,7 +316,9 @@ page.listeners.delete(onRequest);
 s = await state();
 first = await firstFrame();
 check('a reload restores the text and the image, shown in the first bitmap', s.text === '# Kept\n\n![](image.png)\n' && centredAt(first?.page, 'magenta', 200), { s, found: first?.page.found });
-check('with no request for it', requested.length > 0 && !requested.some((u) => u.includes('image')), requested.filter((u) => u.includes('image')));
+// A shared JS chunk may itself be named images-<hash>.js. Look for the actual document asset.
+const reloaded = requested.filter((url) => new URL(url).pathname.endsWith('/image.png'));
+check('with no request for it', requested.length > 0 && reloaded.length === 0, reloaded);
 
 await withoutApp(`new Promise((resolve, reject) => {
   const request = indexedDB.open('liveprint', 1);
@@ -370,17 +374,25 @@ await until('wrong folder refused', async () => (await state()).failure !== '');
 s = await state();
 check('Save asks for the folder, and refuses one that does not hold the file', s.failure === 'Could not save notes.md: Choose the folder that contains notes.md' && s.edited && (await opfsRead('notes', 'notes.md')) === '# Notes\n\n', s);
 await evaluate(`__picker.folder = 'notes'`);
+await opfsWrite('notes', 'image.png', 'another document owns these bytes');
+await key('s', { ctrl: true });
+await until('image collision refused', async () => (await state()).failure.includes('A different file'));
+s = await state();
+check('a different image of the same name is never overwritten and the Markdown is not partially saved',
+  (await opfsRead('notes', 'image.png')) === 'another document owns these bytes' &&
+  (await opfsRead('notes', 'notes.md')) === '# Notes\n\n' && s.edited, s);
+await evaluate(`(async () => { const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('notes'); await dir.removeEntry('image.png'); })()`);
 await key('s', { ctrl: true });
 await until('saved with its image', async () => !(await state()).edited);
 s = await state();
 const savedMd = await opfsRead('notes', 'notes.md');
 const savedImage = await opfsRead('notes', 'image.png', true);
 check('Save in the right folder writes the .md and the image beside it, byte for byte', savedMd === '# Notes\n\n![](image.png)' && savedImage === pastedBytes, { savedMd, image: savedImage?.length, pasted: pastedBytes.length });
-check('then the notice is gone, and the folder was asked for once per save', s.notice === '' && s.failure === '' && (await evaluate('__picker.folders')) === 2, { s, folders: await evaluate('__picker.folders') });
+check('then the notice is gone, and the folder was asked for once per save', s.notice === '' && s.failure === '' && (await evaluate('__picker.folders')) === 3, { s, folders: await evaluate('__picker.folders') });
 await type('\n\nMore.');
 await key('s', { ctrl: true });
 await until('saved again', async () => !(await state()).edited);
-check('a later save knows the folder and asks for none', (await evaluate('__picker.folders')) === 2 && (await opfsRead('notes', 'notes.md')).endsWith(')\n\nMore.'));
+check('a later save knows the folder and asks for none', (await evaluate('__picker.folders')) === 3 && (await opfsRead('notes', 'notes.md')).endsWith(')\n\nMore.'));
 
 const beforeQuick = (await state()).text;
 await makeImage('quick.png', 'green', 3000, 2000);
@@ -514,12 +526,46 @@ check('Choose folder through the folder input reads the image: shown, notice gon
 
 console.log('\nDropping a Markdown file with its image');
 writeFileSync(join(folder, 'dropped.md'), '# Dropped with its image\n\n![](image.png)\n');
+// Hold the image store like another tab with a large pending save. The first
+// preview must use the right image before the save can finish. Waiting just for
+// the filename can still observe the previous edit's final frame.
+const previous = await evaluate(`new Promise((resolve, reject) => {
+  const request = indexedDB.open('liveprint');
+  request.onerror = () => reject(request.error);
+  request.onsuccess = () => {
+    const tx = request.result.transaction('images', 'readwrite');
+    const store = tx.objectStore('images');
+    const limit = performance.now() + 5000;
+    window.__held = true;
+    const hold = () => {
+      if (__held && performance.now() < limit) store.get([0, 0]).onsuccess = hold;
+    };
+    tx.oncomplete = () => { window.__held = false; request.result.close(); };
+    hold();
+    resolve(__sent);
+  };
+})`);
 await markFrames();
+// Deliver the picture in one task and the replacement text later, just as
+// when the next picture takes time to read from disk.
+await evaluate(`(() => {
+  const post = __worker.postMessage;
+  __worker.postMessage = (message, transfer) => {
+    if (message.kind !== 'edit') return post(message, transfer);
+    __worker.postMessage = post;
+    setTimeout(() => post(message, transfer), 180);
+  };
+})()`);
 await drop([join(folder, 'dropped.md'), join(folder, 'image.png')], await centreOf('#pages'));
 await until('dropped.md open', async () => (await state()).name === 'dropped.md');
+await until('the new document reaches the compiler', () => evaluate(`__sent !== ${previous}`));
+first = await until('the new image reaches the preview', firstFrame);
+check('replacing the pictures never recompiles the previous document',
+  await evaluate(`__frames.slice(__since).every((f) => f.rev !== ${previous})`));
+check('the new page paints while a competing image write is pending', await evaluate('window.__held'));
+await evaluate('window.__held = false');
 await settled();
 s = await state();
-first = await firstFrame();
 check('a .md dropped with its image opens with the image shown, and nothing to notice', centredAt(first?.page, 'magenta', 200) && s.notice === '' && !s.edited, { s, found: first?.page.found });
 
 console.log('\nLinking around an image');

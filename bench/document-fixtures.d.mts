@@ -1,0 +1,20 @@
+export function foreignPdf(): Buffer<ArrayBuffer>;
+export function ledgerPdf(pages?: number): Buffer<ArrayBuffer>;
+export function formPdf(): Buffer<ArrayBuffer>;
+export function taggedEquations(): Buffer<ArrayBuffer>;
+export function markedSections(): Buffer<ArrayBuffer>;
+export function coveredPdf(redaction?: boolean): Buffer<ArrayBuffer>;
+export function reviewedPdf(source?: Uint8Array, unsupported?: boolean): Buffer<ArrayBuffer>;
+export function privatePhoto(orientation?: number, little?: boolean): Buffer<ArrayBuffer>;
+export function privateRaster(format: 'png' | 'gif' | 'webp', orientation?: number, animated?: boolean): Buffer<ArrayBuffer>;
+export function scannedPdf(language?: string, hiddenLayer?: boolean | 'stamp'): Buffer<ArrayBuffer>;
+export function photographedPdf(degrees: number, faint?: boolean, quality?: number): Buffer<ArrayBuffer>;
+export function photoPage(jpeg: Buffer): Buffer<ArrayBuffer>;
+export function invoicePhoto(angle?: number, rule?: number): Buffer<ArrayBuffer>;
+export function illustratedPhoto(angle?: number): Buffer<ArrayBuffer>;
+export function priceSheet(): Buffer<ArrayBuffer>;
+export function newsletter(): Buffer<ArrayBuffer>;
+
+export function illustratedReport(): Buffer<ArrayBuffer>;
+export function commentedWord(): Buffer<ArrayBuffer>;
+export function letterWord(options?: { first?: boolean; even?: boolean; settings?: boolean }): Buffer<ArrayBuffer>;

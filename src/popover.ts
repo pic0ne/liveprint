@@ -38,6 +38,7 @@ export class Popover {
   }
 
   open(): void {
+    if (this.#button.getAttribute('aria-disabled') === 'true') return;
     const turn = ++this.#turn;
     this.#button.setAttribute('aria-expanded', 'true');
     void Promise.resolve(this.#fill()).then((focus) => {

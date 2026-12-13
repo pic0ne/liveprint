@@ -40,15 +40,66 @@
           <div class="recent-panel" id="recent-panel" role="menu" aria-label="Recent documents" hidden></div>
         </div>
         <button type="button" id="save" aria-keyshortcuts="Control+S Meta+S" title="Save (Ctrl+S). Shift-click or press Shift+Ctrl+S to save as">Save</button>
-        <button type="button" id="download-pdf" aria-label="Download .pdf"><span class="long">Download </span>.pdf</button>
+        <div class="export" id="export">
+          <button type="button" id="download-pdf" aria-label="Download .pdf" title="Download PDF without editable source"><span class="long">Download </span>.pdf</button>
+          <button type="button" class="export-toggle" aria-label="More export options" title="More export options" aria-haspopup="menu" aria-expanded="false" aria-controls="export-panel">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <div class="export-panel" id="export-panel" role="menu" aria-label="Export a copy" hidden>
+            <button type="button" role="menuitem" tabindex="-1" data-format="editable">Editable PDF…<span>Include Markdown and images inside the PDF</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="zip">Markdown &amp; images…<span>Keep the source together in a ZIP</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="docx">Word (.docx)<span>Edit in Word, including tables and equations</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="odt">OpenDocument (.odt)<span>Edit in LibreOffice Writer</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="xlsx" hidden>Spreadsheet (.xlsx)…<span>One worksheet per selected table</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="html">Web page (.html)<span>One file with images and MathML</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="epub">Ebook (.epub)…<span>Reflowable chapters for an ebook reader</span></button>
+            <button type="button" role="menuitem" tabindex="-1" data-format="clipboard">Copy formatted…<span>Selection or document for Word or email</span></button>
+          </div>
+        </div>
       </div>
     </header>
     <main class="split" id="split">
-      <section class="editor" id="editor" aria-label="Markdown"></section>
-      <div class="divider" id="divider" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"></div>
+      <section class="editor" id="editor" aria-label="Markdown">
+        <div id="paste-notice" hidden>
+          <span id="paste-summary" role="status"></span>
+          <button type="button" id="paste-table" class="quiet" hidden>Adjust table…</button>
+          <button type="button" id="paste-plain" class="quiet">Use plain text</button>
+          <button type="button" id="paste-dismiss" class="quiet" aria-label="Dismiss paste options">×</button>
+        </div>
+      </section>
+      <div class="divider" id="divider" role="separator" aria-orientation="vertical" aria-label="Resize panes" aria-controls="editor" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" tabindex="0"></div>
       <section class="preview" aria-label="Preview">
-        <div class="pages" id="pages"></div>
-        <div class="overlay" id="overlay" hidden></div>
+        <div class="review-tools" id="review-tools" hidden>
+          <button type="button" class="quiet" id="review-info" aria-haspopup="dialog"></button>
+          <div class="review-tabs">
+            <button type="button" class="quiet" id="compare-pages" aria-haspopup="dialog" title="Compare printed pages with the current draft" hidden>Compare…</button>
+            <button type="button" class="quiet" id="show-preview" aria-pressed="true" aria-controls="pages">Preview</button>
+            <button type="button" class="quiet" id="show-original" aria-pressed="false" aria-controls="original-view">Original</button>
+          </div>
+        </div>
+        <section id="original-view" aria-label="Original PDF" hidden>
+          <div class="review-controls">
+            <button type="button" class="quiet" id="previous-page" aria-label="Previous original page">←</button>
+            <label>Page <input type="number" min="1" id="original-page" aria-label="Original page"></label>
+            <span id="page-count"></span>
+            <button type="button" class="quiet" id="next-page" aria-label="Next original page">→</button>
+            <button type="button" class="quiet" id="next-check" hidden>Next check</button>
+            <button type="button" class="quiet" id="previous-comment" hidden>Previous comment</button>
+            <button type="button" class="quiet" id="next-comment" hidden>Next comment</button>
+            <button type="button" class="quiet" id="capture" aria-haspopup="dialog" title="Copy a region as an image or recognize text">Capture…</button>
+            <button type="button" class="quiet" id="zoom-original" aria-label="Zoom original page" aria-pressed="false">Zoom</button>
+          </div>
+          <div class="review-message">
+            <div id="review-note" role="status"></div>
+            <button type="button" class="quiet" id="comment-link" hidden>Go to text</button>
+            <button type="button" class="quiet" id="check-toggle" aria-pressed="false" hidden>Mark checked</button>
+          </div>
+          <div id="original-scroll" tabindex="0" aria-label="Original page image" role="region">
+            <div id="original-paper" role="group" hidden><div id="original-mark" hidden></div></div>
+          </div>
+        </section>
+        <div class="pages" id="pages" role="region" aria-label="PDF pages" tabindex="0"></div>
+        <div class="overlay" id="overlay" role="status" hidden></div>
         <p class="loading" id="loading" role="status" hidden></p>
       </section>
     </main>

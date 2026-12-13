@@ -19,18 +19,20 @@ const loadedFace = (face: FontFace) =>
  * which typst reads fine, and Firefox sometimes never finishes loading NewCM10 Italic in a worker.
  */
 export async function measureFaces(fonts: Uint8Array[], into: FontFaceSet): Promise<(Advance | null)[]> {
-  const context = new OffscreenCanvas(1, 1).getContext('2d')!;
   const faces = fonts.map((bytes) => new FontFace(`liveprint-measure-${count++}`, bytes as Uint8Array<ArrayBuffer>));
   const loaded = await Promise.all(faces.map(loadedFace));
   return loaded.map((face) => {
     if (!face) return null;
     into.add(face);
-    const font = `100px "${face.family}"`;
+    // A long document can ask each candidate face for thousands of previously unseen
+    // words. Keep the same font on its canvas instead of reparsing it for each miss.
+    const context = new OffscreenCanvas(1, 1).getContext('2d')!;
+    context.font = `100px "${face.family}"`;
     const widths = new Map<string, number>();
     return (text) => {
       let width = widths.get(text);
       if (width === undefined) {
-        context.font = font;
+        if (widths.size >= 32_768) widths.clear();
         widths.set(text, (width = context.measureText(text).width / 100));
       }
       return width;

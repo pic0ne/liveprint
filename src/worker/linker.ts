@@ -1,10 +1,12 @@
 import type { TextPiece } from '../convert/toTypst';
 import type { Fit, Fitter } from '../linking/edges';
 import { type ImageBox, imageAt, imageOf } from '../linking/imageBoxes';
-import { parseRuns, type Run } from '../linking/runs';
+import { LAYER_ADVANCE, parseRuns, type Run } from '../linking/runs';
 import { type PageRuns, SourceIndex, type Spot } from '../linking/sourceIndex';
-import type { TextPage } from '../protocol';
+import type { PageRange, TextPage } from '../protocol';
 import type { PageRaster } from './raster';
+
+type PageText = Pick<PageRaster, 'pages' | 'pageKey' | 'semantics'>;
 
 export interface Linked {
   index: SourceIndex;
@@ -34,7 +36,7 @@ export function spotOf({ index, pages, images }: Linked, offset: number): Spot |
  * that page's text layer.
  */
 export class Linker {
-  readonly #raster: PageRaster;
+  readonly #raster: PageText;
   /** A run belongs to one page's cache key, and so to one theme, so it is fitted once. */
   readonly #fits = new WeakMap<Run, Fit>();
   #fitter: Fitter = () => ({ face: null, spacing: 0, scale: 1, edges: [] });
@@ -42,10 +44,22 @@ export class Linker {
   #images: () => Promise<ImageBox[]> = async () => [];
   #linked: Linked | null = null;
   #runs = new Map<string, Run[]>();
+  /** Keys read during the last interrupted pass. Bound this to one attempt. */
+  #partial = new Map<string, Run[]>();
   /** Each page's runs as the preview's text layer last got them. */
-  #posted: Run[][] = [];
+  #posted: { runs: Run[]; estimated: boolean }[] = [];
+  readonly #pending = new Set<number>();
+  #visible: PageRange = { first: 0, last: 0 };
 
-  constructor(raster: PageRaster) {
+  set visible(range: PageRange) {
+    this.#visible = range;
+    if (!this.#linked) return;
+    for (let i = range.first - 1; i <= range.last + 1; i++) {
+      if (this.#posted[i]?.estimated) this.#pending.add(i);
+    }
+  }
+
+  constructor(raster: PageText) {
     this.#raster = raster;
   }
 
@@ -55,6 +69,8 @@ export class Linker {
     this.#images = images;
     this.#fitter = fitter;
     this.#linked = null;
+    this.#pending.clear();
+    this.#posted.length = Math.min(this.#posted.length, this.#raster.pages.length);
   }
 
   #fit(run: Run): Fit {
@@ -68,29 +84,66 @@ export class Linker {
     return { face, spacing, scale };
   }
 
-  /** The pages whose runs changed since the last call, set out for the preview's text layer. */
-  textChanges({ pages }: Linked): TextPage[] {
-    const changed = pages.flatMap(({ width, height, runs }, index) =>
-      runs === this.#posted[index]
-        ? []
-        : [{ index, width, height, runs: runs.map((run) => ({ ...run, ...this.#layerFit(run) })) }],
-    );
-    this.#posted = pages.map((page) => page.runs);
+  /** Fit the visible pages first, then yield to the mailbox between small batches.
+   * Never mark a page as sent until this batch includes it. A new compile can interrupt a pass. */
+  textChanges(): TextPage[] {
+    const changed: TextPage[] = [];
+    if (!this.#linked || !this.#pending.size) return changed;
+    const { pages } = this.#linked;
+    const { first, last } = this.#visible;
+    const add = (index: number) => {
+      if (!this.#pending.delete(index)) return;
+      const { width, height, runs } = pages[index]!;
+      // Outside the viewport a transparent line only needs to be searchable. Its
+      // exact text and bounding box are already known. Fit individual characters
+      // as it approaches the viewport. Clicks always use the precise fit.
+      const estimated = pages.length > 16 && (index < first - 1 || index > last + 1);
+      if (estimated && this.#posted[index]?.runs === runs) return;
+      const layer = estimated ? runs.map((run) => ({
+        ...run, face: null, spacing: 0, scale: run.w / (Math.max(1, run.text.length) * LAYER_ADVANCE * run.h),
+      })) : runs.map((run) => ({ ...run, ...this.#layerFit(run) }));
+      changed.push({ index, width, height, runs: layer, estimated });
+      this.#posted[index] = { runs, estimated };
+    };
+    const until = performance.now() + 6;
+    for (let i = first; i <= last && i < pages.length; i++) add(i);
+    add(first - 1);
+    add(last + 1);
+    for (const index of this.#pending) {
+      if (pages.length > 8 && (changed.length >= 16 || (changed.length && performance.now() >= until))) break;
+      add(index);
+    }
     return changed;
   }
 
-  async linked(): Promise<Linked> {
+  async linked(shouldDefer?: () => Promise<boolean>): Promise<Linked | undefined> {
     if (this.#linked) return this.#linked;
     const runs = new Map<string, Run[]>();
     const pages: PageRuns[] = [];
-    for (const [i, { width, height }] of this.#raster.pages.entries()) {
+    const sizes = this.#raster.pages;
+    let until = performance.now() + 12;
+    for (const [i, { width, height }] of sizes.entries()) {
       const key = await this.#raster.pageKey(i);
-      const pageRuns = runs.get(key) ?? this.#runs.get(key) ?? parseRuns(await this.#raster.semantics(i));
+      const pageRuns = runs.get(key) ?? this.#runs.get(key) ?? this.#partial.get(key) ?? parseRuns(await this.#raster.semantics(i));
       runs.set(key, pageRuns);
       pages.push({ width, height, runs: pageRuns });
+      if (shouldDefer && sizes.length > 16 && (performance.now() >= until || i === sizes.length - 1)) {
+        if (await shouldDefer()) {
+          this.#partial = runs;
+          return;
+        }
+        until = performance.now() + 12;
+      }
     }
+    this.#partial.clear();
     this.#runs = runs;
     const images = await this.#images().catch(() => []);
-    return (this.#linked = { index: SourceIndex.build(pages, this.#pieces, (run) => this.#fit(run).edges), pages, images });
+    const index = SourceIndex.build(pages, this.#pieces, (run) => this.#fit(run).edges);
+    const { first, last } = this.#visible;
+    for (let i = 0; i < pages.length; i++) {
+      const posted = this.#posted[i];
+      if (pages[i]!.runs !== posted?.runs || (posted.estimated && (pages.length <= 16 || i >= first - 1 && i <= last + 1))) this.#pending.add(i);
+    }
+    return (this.#linked = { index, pages, images });
   }
 }

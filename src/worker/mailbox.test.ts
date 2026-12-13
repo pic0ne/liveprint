@@ -5,7 +5,7 @@ import type { ThemeId } from '../settings';
 import { Mailbox } from './mailbox';
 
 const edit = (rev: number) => ({ kind: 'edit', rev: rev as Rev, markdown: `v${rev}` }) as const;
-const pdf = (rev: number) => ({ kind: 'pdf', rev: rev as Rev }) as const;
+const pdf = (rev: number) => ({ kind: 'pdf', id: 1, rev: rev as Rev, settings: settings('book').settings }) as const;
 const view = (widthPx: number) => ({ kind: 'view', widthPx, dpr: 1, visible: { first: 0, last: 0 } }) as const;
 const locate = (id: number) => ({ kind: 'locate', id, offset: id }) as const;
 const source = (id: number) => ({ kind: 'source', id, page: 0, fx: 0, fy: 0 }) as const;
@@ -15,7 +15,7 @@ const settings = (theme: ThemeId) => ({ kind: 'settings', settings: { paper: 'a4
 const custom = (id: number, name: string | null) => ({ kind: 'custom', id, prelude: name === null ? null : { name, text: `// ${name}` } }) as const;
 
 /** A mailbox whose compiles finish only when the test says so. */
-function harness() {
+function harness(interruptible = false) {
   const log: string[] = [];
   const running: (() => void)[] = [];
   const job = (name: string) => () =>
@@ -38,8 +38,11 @@ function harness() {
     edit: (e) => job(`edit ${e.rev}`)(),
     view: (v) => log.push(`view ${v.widthPx}`),
     images: (updates) => log.push(`images ${updates.map(({ path, bytes }) => `${path}=${bytes?.length ?? null}`).join(' ')}`),
-    pdf: (rev) => job(`pdf ${rev}`)(),
-    link: (request) => job(`${request.kind} ${request.id}`)(),
+    pdf: ({ rev }) => job(`pdf ${rev}`)(),
+    link: async (request, shouldDefer) => {
+      await job(`${request.kind} ${request.id}`)();
+      if (interruptible && await shouldDefer()) return 'defer';
+    },
     raster: async () => {
       if (raster.batchesLeft === 0) return false;
       await job('raster')();
@@ -55,6 +58,69 @@ function harness() {
   };
   return { mailbox, log, settle, finishCurrent, raster };
 }
+
+test('a book-length linking pass can yield to edits and exports without losing a click or resurrecting a stale cursor', async () => {
+  const { mailbox, log, settle, finishCurrent } = harness(true);
+  mailbox.receive(locate(1));
+  mailbox.booted();
+  await settle();
+  mailbox.receive(edit(2));
+  mailbox.receive(locate(2));
+  mailbox.receive(source(3));
+  await finishCurrent();
+  await finishCurrent();
+  mailbox.receive(pdf(2));
+  await finishCurrent();
+  await finishCurrent();
+  mailbox.receive(view(280));
+  await finishCurrent();
+  await finishCurrent();
+  expect(log).toEqual(['locate 1', 'edit 2', 'source 3', 'pdf 2', 'source 3', 'view 280', 'locate 2']);
+  expect(mailbox.phase).toBe('idle');
+});
+
+test('opening a new document never compiles old text with the incoming layout or pictures', async () => {
+  const { mailbox, log, settle, finishCurrent, raster } = harness();
+  mailbox.booted();
+  mailbox.receive(edit(1));
+  await settle();
+  mailbox.receive(edit(2));
+  mailbox.receive(source(1));
+  mailbox.receive({ kind: 'opening' });
+  mailbox.receive(settings('paper'));
+  mailbox.receive(image('old.png', null));
+  raster.batchesLeft = 1;
+  await finishCurrent();
+  await finishCurrent();
+  mailbox.receive(image('new.png', 100));
+  await settle();
+  mailbox.receive(image('chart.png', 200));
+  mailbox.receive(locate(2));
+  await settle();
+  expect(log).toEqual(['edit 1', 'images old.png=null', 'settings paper', 'images new.png=100', 'images chart.png=200']);
+  expect(mailbox.phase).toBe('idle');
+  mailbox.receive(edit(4));
+  await settle();
+  await finishCurrent();
+  await finishCurrent();
+  await finishCurrent();
+  mailbox.receive(image('chart.png', 300));
+  await settle();
+  expect(log.slice(5)).toEqual(['edit 4', 'locate 2', 'raster', 'images chart.png=300', 'edit 4']);
+});
+
+test('a link calculation paused during a document switch stays with its own document', async () => {
+  const { mailbox, log, settle, finishCurrent } = harness(true);
+  mailbox.booted();
+  mailbox.receive(source(1));
+  await settle();
+  mailbox.receive({ kind: 'opening' });
+  mailbox.receive(edit(2));
+  await finishCurrent();
+  await finishCurrent();
+  expect(log).toEqual(['source 1', 'edit 2']);
+  expect(mailbox.phase).toBe('idle');
+});
 
 test('edits sent while booting coalesce to the newest', async () => {
   const { mailbox, log, settle } = harness();

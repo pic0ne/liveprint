@@ -1,5 +1,5 @@
 // Book: Libertinus Serif, justified, indented paragraphs, old-style figures, quiet rules.
-#set text(font: "Libertinus Serif", size: 11.5pt, lang: "en", number-type: "old-style")
+#set text(font: "Libertinus Serif", size: 11.5pt, number-type: "old-style")
 #set par(justify: true, leading: 0.62em, spacing: 0.62em, first-line-indent: 1.2em)
 #set page(
   header: context if here().page() > 1 { align(center, text(size: 0.9em, style: "italic", running-head("[day padding:none] [month repr:long] [year]"))) },

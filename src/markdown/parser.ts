@@ -286,10 +286,51 @@ const TocSyntax: MarkdownConfig = {
   ],
 };
 
-/**
- * The one Markdown dialect: CommonMark + GFM + `$..$` / `$$..$$` math + YAML front matter + footnotes + `[[toc]]`. The
- * editor and the converter both use it.
- */
-export const markdownExtensions: MarkdownExtension = [GFM, MathSyntax, FrontMatterSyntax, FootnoteSyntax, TocSyntax];
+/** A deliberate page boundary belongs to the document, never a quote, code block, list item or footnote. */
+const pageLine = (cx: BlockContext, line: Line) => !isCode(line) && cx.parentType().name === 'Document' &&
+  /^\[\[pagebreak\]\][ \t]*$/i.test(line.text.slice(line.pos));
+const PageBreakSyntax: MarkdownConfig = {
+  defineNodes: [{ name: 'PageBreak', block: true, style: tags.processingInstruction }],
+  parseBlock: [{
+    name: 'PageBreak',
+    parse(cx, line) {
+      if (!pageLine(cx, line)) return false;
+      cx.addElement(cx.elt('PageBreak', cx.lineStart + line.pos, cx.lineStart + line.text.length));
+      cx.nextLine();
+      return true;
+    },
+    endLeaf: pageLine, before: 'LinkReference',
+  }],
+};
+
+// Only line breaks and paired, attribute-free inline formatting. Other HTML syntax
+// remains literal. There is no DOM, CSS, image or script evaluation here.
+const inlineTags = new Map(Object.entries({
+  u: 'Underline', mark: 'Highlight', sup: 'Superscript', sub: 'Subscript',
+  strong: 'StrongEmphasis', em: 'Emphasis', s: 'Strikethrough',
+}).map(([name, resolve]) => [name, { resolve, mark: 'FormatMark' }]));
+
+const Formatting: MarkdownConfig = {
+  defineNodes: [
+    { name: 'Underline' }, { name: 'Highlight' }, { name: 'Superscript' }, { name: 'Subscript' },
+    { name: 'FormatMark', style: tags.processingInstruction },
+  ],
+  parseInline: [{
+    name: 'InlineFormatting', before: 'HTMLTag',
+    parse(cx, next, pos) {
+      if (next !== 60) return -1;
+      const start = cx.slice(pos, pos + 9);
+      const br = /^<br[ \t]*\/?>/i.exec(start);
+      if (br) return cx.addElement(cx.elt('HardBreak', pos, pos + br[0].length));
+      const match = /^<(\/?)([a-z]{1,6})>/i.exec(start);
+      const type = match && inlineTags.get(match[2]!.toLowerCase());
+      if (!type) return -1;
+      return cx.addDelimiter(type, pos, pos + match[0].length, !match[1], !!match[1]);
+    },
+  }],
+};
+
+/** The editor and both converters use the same CommonMark + GFM dialect. */
+export const markdownExtensions: MarkdownExtension = [GFM, MathSyntax, FrontMatterSyntax, FootnoteSyntax, TocSyntax, PageBreakSyntax, Formatting];
 
 export const markdownParser = commonmark.configure(markdownExtensions);

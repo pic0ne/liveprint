@@ -75,3 +75,28 @@ test('pages are sized from the view width, with density capped at 2', () => {
   ]);
   expect(plan.nextBatch().map((job) => job.pixelPerPt)).toEqual([1200 / 595, 1200 / 842]);
 });
+test('a long document draws only nearby pages, evicts keys with their bitmaps and redraws after a jump back', () => {
+  const plan = new RasterPlan();
+  plan.setView(view([0, 0]));
+  const pages = Array(700).fill(A4);
+  plan.setDocument(pages);
+  expect(drainOrder(plan).flat()).toEqual(Array.from({ length: 16 }, (_, i) => i));
+  expect(plan.final).toBe(true);
+  expect(plan.sizes).toHaveLength(700);
+  expect(plan.sizes[699]).toMatchObject({ width: 595, height: 842, deferred: true });
+  plan.setView(view([4, 5]));
+  expect(plan.final).toBe(true);
+  plan.setView(view([100, 101]));
+  expect(plan.nextBatch().map((job) => job.index)).toEqual([99, 100, 101, 102]);
+  expect(drainOrder(plan).flat()).toHaveLength(16);
+  plan.setDocument(pages);
+  expect(plan.nextBatch().every((job) => job.cacheKey)).toBe(true);
+  plan.setView(view([0, 0]));
+  expect(keys(plan.nextBatch())).toEqual([[0, undefined], [1, undefined]]);
+  plan.setView(view([697, 699], 600, 2));
+  expect(plan.nextBatch().map((job) => job.index)).toEqual([696, 697, 698, 699]);
+  expect(drainOrder(plan).flat().length).toBeLessThan(8);
+  expect(plan.sizes.reduce((pixels, size) => pixels + (size.deferred ? 0 : size.width * size.height), 0)).toBeLessThanOrEqual(16_000_000);
+  plan.setDocument([A4, A4]);
+  expect(drainOrder(plan).flat()).toHaveLength(2);
+});

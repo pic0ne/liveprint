@@ -21,6 +21,20 @@ export const MARGIN_MM: Record<Margins, number> = { narrow: 18, normal: 25, wide
 export const PAPER_LABEL: Record<Paper, string> = { a4: 'A4', 'us-letter': 'Letter' };
 export const MARGINS_LABEL: Record<Margins, string> = { narrow: 'Narrow', normal: 'Normal', wide: 'Wide' };
 
+/** Theme names and sample faces for the menu. Reading these must not pull the
+ * typesetter and its Typst templates into the editor's JavaScript. */
+export interface ThemeOption {
+  label: string;
+  face: string | null;
+}
+
+export const THEME_OPTIONS: Record<ThemeId, ThemeOption> = {
+  book: { label: 'Book', face: 'fonts/LibertinusSerif-Regular.otf' },
+  paper: { label: 'Paper', face: 'fonts/NewCMMath-Regular.otf' },
+  modern: { label: 'Modern', face: 'fonts/IBMPlexSans-Regular.otf' },
+  custom: { label: 'Custom', face: null },
+};
+
 /** Regions whose default paper is US Letter, from CLDR's measurement data. */
 const LETTER_REGIONS = new Set(['BZ', 'CA', 'CL', 'CO', 'CR', 'GT', 'MX', 'NI', 'PA', 'PH', 'PR', 'SV', 'US', 'VE']);
 

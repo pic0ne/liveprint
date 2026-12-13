@@ -39,6 +39,7 @@ await page.send('Page.addScriptToEvaluateOnNewDocument', {
     window.Worker = class extends Worker {
       constructor(...args) {
         super(...args);
+        if (args[1]?.name !== 'liveprint-compiler') return;
         window.__worker = this;
         this.addEventListener('message', ({ data }) => {
           if (data.kind === 'pages') __shown = { rev: data.rev, theme: data.settings.theme, final: data.final };
@@ -173,8 +174,8 @@ s = await state();
 check('the next visit starts cleanly in Book', s.failure === '' && s.checked === 'book' && s.shown === 'book', s);
 
 /**
- * An update of the app keeps the theme fonts cached before it. The update is a copy of sw.js with another version,
- * which the browser installs on the next navigation, like any new build.
+ * An update must leave the current page's lazy reader available, then retire
+ * the old app after closing the page, keeping the already downloaded fonts.
  */
 console.log('\nAn update keeps the cached theme fonts');
 await page.send('Page.navigate', { url: 'about:blank' });
@@ -192,9 +193,54 @@ try {
   await settledIn('paper');
   await choose('book');
   await settledIn('book');
-  writeFileSync(swPath, original.replace(`"version":"${version}"`, `"version":"updated0000"`));
+  const reader = /"assets\/import-[\w-]+\.js"/.exec(original)[0];
+  const neighbor = 'liveprint-other-installation:ac791a44f210';
+  const legacy = 'liveprint-fonts-34aa1e6f466d';
+  // The previous release had no scope in its cache names. Put one Paper
+  // face there, and leave the other three in the outgoing scoped cache.
+  await evaluate(`(async () => {
+    await caches.open(${J(neighbor)});
+    const current = await caches.open((await caches.keys()).find(name => name.includes(':fonts-')));
+    const old = await caches.open(${J(legacy)});
+    const face = new URL('fonts/NewCM10-Regular.otf', document.baseURI);
+    await old.put(face, await current.match(face, { ignoreVary: true }));
+    await current.delete(face, { ignoreVary: true });
+    await old.put(new URL('fonts/NotoSansThai-Regular.ttf', document.baseURI), new Response('stale'));
+    return true;
+  })()`);
+  let installing, activated = false;
+  page.listeners.add(({ method, params }) => {
+    if (method !== 'ServiceWorker.workerVersionUpdated') return;
+    for (const v of params.versions) {
+      if (v.status === 'installed') installing = v.versionId;
+      if (v.status === 'activated' && v.versionId === installing) activated = true;
+    }
+  });
+  await page.send('ServiceWorker.enable');
+  writeFileSync(swPath, original.replace(`"version":"${version}"`, `"version":"updated0000"`)
+    .replace(/"fontsVersion":"\w+"/, '"fontsVersion":"updatedfonts"').replace(reader + ',', ''));
+  await evaluate('navigator.serviceWorker.ready.then(r => r.update()).then(() => true)');
+  await until('the update installed', () => evaluate(`navigator.serviceWorker.ready.then(r => r.waiting?.state === 'installed')`), 600);
+  const available = await evaluate(`(async () => {
+    const file = new URL(${reader}, document.baseURI).href;
+    const app = (await caches.keys()).find(k => k.endsWith(':${version}'));
+    return !!app && !!(await caches.match(file, { cacheName: app, ignoreVary: true })) && !!(await import(file));
+  })()`);
+  check('an open tab can still load its first document reader after an app update', available);
+  await page.send('Page.navigate', { url: 'about:blank' });
+  await until('the update activated after closing the old app', async () => activated, 200);
   await load();
-  await until('the update activated', () => evaluate(`caches.keys().then((keys) => keys.includes('liveprint-updated0000') && !keys.includes('liveprint-${version}'))`), 600);
+  const keys = await evaluate('caches.keys()');
+  check('the retired build is removed after closing its last page',
+    keys.some((n) => n.endsWith(':updated0000')) && !keys.some((n) => n.endsWith(':' + version)), keys);
+  check('updates leave neighboring installations alone', keys.includes(neighbor));
+  const migrated = await evaluate(`(async () => {
+    const cache = await caches.open((await caches.keys()).find(name => name.endsWith(':fonts-updatedfonts')));
+    return (await cache.keys()).map(entry => entry.url.split('/').pop());
+  })()`);
+  check('the update keeps verified legacy and scoped fonts and drops stale bytes',
+    !keys.includes(legacy) && migrated.filter(file => file.startsWith('NewCM10-')).length === 4 &&
+      !migrated.includes('NotoSansThai-Regular.ttf'), migrated);
   blocked = true;
   const before = failedFetches;
   await choose('paper');

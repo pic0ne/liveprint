@@ -72,6 +72,9 @@ export class ProofMargin {
     // Half a pixel off the row, so the 1px line lands on one row of device pixels instead of blurring across two.
     const fromY = Math.round(y - origin.top) + 0.5;
     const toY = Math.round(line.bottom - origin.top) - 0.5;
-    this.#leader.setAttribute('d', `M${fromX - LEVEL} ${fromY}H${fromX + LEVEL}L${toX - LEVEL} ${toY}H${toX}`);
+    // Stay in the gutter until the line clears any review controls and comments above the page.
+    const corner = Math.floor(preview.top - origin.top) + 4.5;
+    const detour = fromY < corner ? `H${fromX - 4.5}V${corner}` : '';
+    this.#leader.setAttribute('d', `M${fromX - LEVEL} ${fromY}${detour}H${fromX + LEVEL}L${toX - LEVEL} ${toY}H${toX}`);
   }
 }

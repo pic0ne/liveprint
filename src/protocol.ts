@@ -31,6 +31,8 @@ export interface View {
 export interface PageSize {
   width: number;
   height: number;
+  /** Reserve space and searchable text, releasing the off-screen bitmap and its renderer key together. */
+  deferred?: true;
 }
 
 export interface PageBitmap {
@@ -52,6 +54,8 @@ export interface LayerRun extends Run, Omit<Fit, 'edges'> {}
 
 /** The text of one page, for the preview's text layer, which lets the reader select and copy it. */
 export interface TextPage {
+  /** Offscreen search text keeps its nodes when exact character spacing arrives. */
+  estimated?: boolean;
   index: number;
   /** In pt. */
   width: number;
@@ -65,7 +69,14 @@ export interface Start {
   publicUrl: string;
 }
 
+/** Network recovery is handled in the window. Workers may miss the online event. */
+export interface RetryFonts {
+  kind: 'retryFonts';
+}
+
 export type ToWorker =
+  /** Stop using the old text while the new document's settings and pictures arrive. */
+  | { kind: 'opening' }
   /** Sent before the first edit and on every change. */
   | { kind: 'settings'; settings: PageSettings }
   /**
@@ -80,9 +91,20 @@ export type ToWorker =
    * SVG image drawn by the main thread, since a worker cannot decode SVG; null for the other types.
    */
   | { kind: 'image'; path: ImagePath; bytes: Bytes | null; drawn: ImageBitmap | null }
-  | { kind: 'pdf'; rev: Rev }
+  | PdfRequest
   | ({ kind: 'view' } & View)
   | LinkRequest;
+
+export interface PdfRequest {
+  kind: 'pdf';
+  /** An ordinary PDF and an editable PDF may have the same rev. Never mix up their replies. */
+  id: number;
+  rev: Rev;
+  settings: PageSettings;
+  /** Present only after the user chose to include source in this one download. */
+  attachment?: Bytes;
+  allowMissingFonts?: boolean;
+}
 
 export interface CustomRequest {
   kind: 'custom';
@@ -110,11 +132,17 @@ export type FromWorker =
       sizes: PageSize[];
       /** Every local image this rev's Markdown references, shown or not, in document order. */
       images: ImagePath[];
+      hasTables?: boolean;
       /** Why mitex rejected each formula shown as typed, in document order. */
       mathErrors: string[];
+      /** Extra script fonts for this document, loaded on first use and cached for offline editing. */
+      scriptFonts?: string[];
+      language?: string;
+      fontNotice?: string;
+      canRetryFonts?: boolean;
       /** Only the pages redrawn since the last message. */
       bitmaps: PageBitmap[];
-      /** False while dirty pages of this rev are still waiting to be drawn. */
+      /** False while pages near this viewport are still waiting to be drawn. */
       final: boolean;
       convertMs: number;
       compileMs: number;
@@ -125,7 +153,8 @@ export type FromWorker =
   | { kind: 'themeFailed'; theme: ThemeId; showing: ThemeId; reason: ThemeFailure }
   /** The Custom theme now typesets with the prelude of request `id`. */
   | { kind: 'custom'; id: number }
-  | { kind: 'pdf'; rev: Rev; bytes: Bytes }
+  | { kind: 'pdf'; id: number; rev: Rev; bytes: Bytes }
+  | { kind: 'pdfFailed'; id: number; rev: Rev; message: string }
   /** The SVG image at `path` prints larger than its drawing: draw it `longSide` pixels along its longer side. */
   | { kind: 'svgWanted'; path: ImagePath; longSide: number }
   | { kind: 'sourced'; id: number; offset: number | null }

@@ -113,6 +113,7 @@ const WATCH_WORKER = `
   const arrayBuffer = Blob.prototype.arrayBuffer;
   Blob.prototype.arrayBuffer = async function () {
     await __held('bytes', this.size);
+    await __held('newBytes', this.size);
     return arrayBuffer.call(this);
   };
   const getHandle = DataTransferItem.prototype.getAsFileSystemHandle;
@@ -573,8 +574,8 @@ await until('the left document open again', async () => (await state()).name ===
 s = await state();
 check('it opens back with that text intact, still Edited', s.text === 'Tab A again. Unsaved.' && s.edited && s.failure === '', s);
 
-// The record's write reads every image again, the worker only the new one, so holding blobs of the first image's
-// size holds the write alone.
+// Hold the new image while watching for any re-read of the previous image. Its reference should only appear
+// once its bytes are kept, even if the user switches documents immediately afterwards.
 const keptImagePaths = (id) =>
   evaluate(`new Promise((resolve) => {
     indexedDB.open('liveprint').onsuccess = ({ target: { result: db } }) => {
@@ -592,18 +593,26 @@ await settled();
 const signed = join(dir, 'signed.png');
 writeFileSync(signed, withChunk(readFileSync(png), 'tEXt', 'Comment\0liveprint'));
 await evaluate(`__hold('bytes', ${readFileSync(png).length})`);
+await evaluate(`__hold('newBytes', ${readFileSync(signed).length})`);
 await drop(signed, await box('.cm-content'));
-await holding('bytes');
+await holding('newBytes');
+const heldWhileWriting = await lockHeld(left);
+check('inserting a picture keeps the lock and waits for the image before adding its reference',
+  heldWhileWriting && !(await state()).text.includes('![](signed.png)'));
+await evaluate(`__release('newBytes')`);
 await until('signed.png inserted', async () => (await state()).text.includes('![](signed.png)'));
+const priorReads = await evaluate('__holds.bytes.reached');
+await evaluate(`__release('bytes')`);
+const pathsAtInsertion = await keptImagePaths(left);
+check('both pictures are already kept without reading the first one again', priorReads === 0 &&
+  pathsAtInsertion.includes('signed.png') && pathsAtInsertion.includes('photo.png'), { priorReads, pathsAtInsertion });
 await showRecent();
 await clickAt(await rowAt('Tab B.'));
 await until('the recent document open', async () => (await state()).text === 'Tab B.');
-await sleep(300);
-const heldWhileWriting = await lockHeld(left);
-await evaluate(`__release('bytes')`);
 await until('the left record let go', async () => !(await lockHeld(left)));
 const keptPaths = await keptImagePaths(left);
-check('the document left stays held until its images are kept, the one inserted just before included', heldWhileWriting && keptPaths.includes('signed.png'), { heldWhileWriting, keptPaths });
+check('switching documents preserves both images in the previous record', keptPaths.includes('photo.png') &&
+  keptPaths.includes('signed.png'), { keptPaths });
 
 await showRecent();
 await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });

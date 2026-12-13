@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { fitRuns } from './edges';
+import { evenEdges, fitRuns } from './edges';
 import type { Run } from './runs';
 import { SourceIndex } from './sourceIndex';
 
@@ -9,6 +9,27 @@ const index = (runs: Run[], pieces: { from: number; text: string; aside?: true }
 const spot = (page: number, x: number, y: number, h: number, lineLeft: number, lineRight: number) => ({ kind: 'text', page, x, y, h, lineLeft, lineRight });
 
 describe('SourceIndex', () => {
+  test('folded ligatures can expand beyond the input buffer and astral offsets still count UTF-16', () => {
+    const text = 'ﬃ'.repeat(60) + '𐐀' + '名';
+    const linked = index([run(text, 0, 10)], [{ from: 0, text }]);
+    expect(linked.sourceAt(0, 2.85, 0.1)).toBe(57);
+    expect(linked.sourceAt(0, 3.05, 0.1)).toBe(62);
+    expect(linked.spotOf(62)?.x).toBe(3.05);
+  });
+  test('measures only runs actually queried, sharing measurements between clicks and cursor moves', () => {
+    const measured: string[] = [];
+    const runs = [run('hello', 10, 10), run('world', 10, 25)];
+    const page = SourceIndex.build([{ width: 100, height: 100, runs }], [{ from: 0, text: 'hello world' }], (item) => {
+      measured.push(item.text);
+      return evenEdges(item);
+    });
+    expect(measured).toEqual([]);
+    expect(page.spotOf(7)).toEqual(spot(0, 0.15, 0.25, 0.1, 0.1, 0.35));
+    expect(page.sourceAt(0, 0.15, 0.3)).toBe(7);
+    expect(measured).toEqual(['world']);
+    expect(page.sourceAt(0, 0.15, 0.15)).toBe(1);
+    expect(measured).toEqual(['world', 'hello']);
+  });
   test('a plain line', () => {
     const plain = index([run('hello world', 10, 10)], [{ from: 0, text: 'hello world' }]);
     expect(plain.sourceAt(0, 0.41, 0.15)).toBe(6);
@@ -61,6 +82,21 @@ describe('SourceIndex', () => {
     expect(table.spotOf(27)).toEqual(spot(0, 0.5, 0.25, 0.1, 0.1, 0.6));
     expect(table.sourceAt(0, 0.51, 0.3)).toBe(27);
     expect(table.sourceAt(0, 0.3, 0.3)).toBe(24);
+  });
+
+  test('a wide table split into column groups links repeated keys and cells printed out of source order', () => {
+    const table = index(
+      [run('Key', 10, 10), run('A', 50, 10), run('ID', 10, 25), run('xx', 50, 25),
+        run('Key', 10, 50), run('B', 50, 50), run('ID', 10, 65), run('yy', 50, 65)],
+      [{ from: 2, text: 'Key' }, { from: 8, text: 'A' }, { from: 30, text: 'ID' }, { from: 35, text: 'xx' },
+        { from: 2, text: 'Key' }, { from: 12, text: 'B' }, { from: 30, text: 'ID' }, { from: 40, text: 'yy' }],
+    );
+    expect(table.spotOf(30)?.y).toBe(0.25);
+    expect(table.spotOf(12)?.y).toBe(0.5);
+    expect(table.spotOf(36)?.y).toBe(0.25);
+    expect(table.spotOf(40)?.y).toBe(0.65);
+    expect(table.sourceAt(0, 0.1, 0.67)).toBe(30);
+    expect(table.sourceAt(0, 0.56, 0.67)).toBe(41);
   });
 
   test('math glyphs share out the formula between the words around it, and a raised one does not stretch the line', () => {

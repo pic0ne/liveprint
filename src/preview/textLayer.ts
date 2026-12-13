@@ -9,9 +9,18 @@ const FALLBACK = 'fonts/DejaVuSansMono.ttf';
 
 const families = new Map<string, string>();
 const runOf = new WeakMap<Node, LayerRun>();
+let editorFallback = '';
+
+/** Reuse the printed fallback fonts in the editor even on machines without system fonts for the script. */
+export function editorFonts(paths?: string[]): void {
+  const next = paths?.map(fontFamily).join(', ') ?? '';
+  if (next === editorFallback) return;
+  editorFallback = next;
+  document.documentElement.style.setProperty('--editor-fonts', next);
+}
 
 /** The CSS family of a font file, added to the document the first time a run asks for it. */
-function family(face: string | null): string {
+export function fontFamily(face: string | null): string {
   const path = face ?? FALLBACK;
   let name = families.get(path);
   if (!name) {
@@ -25,19 +34,25 @@ function family(face: string | null): string {
 }
 
 /** Positions in page fractions, and sizes in the layer's width, so the layer scales with the page. */
-export function fillLayer(layer: HTMLElement, { width, height, runs }: TextPage): void {
+export function fillLayer(layer: HTMLElement, { width, height, runs, estimated }: TextPage): void {
   const cqw = (pt: number) => `${(pt / width) * 100}cqw`;
+  // Keep the text nodes selected by Find or a cross-page drag when this page scrolls into view.
+  const existing = layer.hasAttribute('data-estimated') ? layer.querySelectorAll('span') : null;
+  const reuse = existing?.length === runs.length && runs.every((run, i) => run.text === existing[i]!.textContent);
+  layer.toggleAttribute('data-estimated', !!estimated);
+  const spans = runs.map((run, i) => {
+    const span = reuse ? existing![i]! : document.createElement('span');
+    if (!reuse) span.textContent = run.text;
+    const style = [`left:${(run.x / width) * 100}%`, `top:${(run.y / height) * 100}%`, `font-size:${cqw(run.h)}`, `font-family:"${fontFamily(run.face)}"`];
+    if (run.spacing !== 0) style.push(`word-spacing:${cqw(run.spacing)}`);
+    if (run.scale !== 1) style.push(`transform:scaleX(${run.scale})`);
+    span.style.cssText = style.join(';');
+    runOf.set(span, run);
+    return span;
+  });
+  if (reuse) return;
   layer.replaceChildren(
-    ...runs.map((run) => {
-      const span = document.createElement('span');
-      span.textContent = run.text;
-      const style = [`left:${(run.x / width) * 100}%`, `top:${(run.y / height) * 100}%`, `font-size:${cqw(run.h)}`, `font-family:"${family(run.face)}"`];
-      if (run.spacing !== 0) style.push(`word-spacing:${cqw(run.spacing)}`);
-      if (run.scale !== 1) style.push(`transform:scaleX(${run.scale})`);
-      span.style.cssText = style.join(';');
-      runOf.set(span, run);
-      return span;
-    }),
+    ...spans,
     // Behind the runs, so a drag between two lines is over it rather than over the layer, whose position Chrome
     // can take for the drag's start: the selection then follows the pointer instead of growing. The same one stays,
     // since a file dropped on a node the new text replaced would go to a node no longer in the page.

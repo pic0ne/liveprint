@@ -11,6 +11,9 @@ export interface Recent {
   preview: string;
   /** Whether another open tab holds it, so this tab cannot open it. */
   elsewhere: boolean;
+  originalName?: string;
+  edited?: boolean;
+  checked?: number;
 }
 
 /** A record as read for the list. */
@@ -20,10 +23,26 @@ export interface KeptDoc {
   file: Pick<DocFile, 'name' | 'handle'>;
   keptAt: number;
   elsewhere: boolean;
+  originalName?: string;
+  edited?: boolean;
+  checked?: number;
 }
 
 /** Longer than any panel shows, so a line of pasted data never goes whole into the page. */
 const PREVIEW_CHARS = 200;
+
+/** A second conversion should be easy to distinguish in Recent and at the Save prompt. */
+export function copyName(name: string, names: readonly string[]): string {
+  const key = (text: string) => text.normalize('NFC').toLowerCase();
+  const taken = new Set(names.map(key));
+  const stem = name.replace(/\.md$/i, '');
+  const length = new TextEncoder().encodeInto(stem, new Uint8Array(230)).read;
+  const base = stem.slice(0, length).trimEnd() || 'Document';
+  for (let i = 1; ; i++) {
+    const suggested = base + (i > 1 ? '-' + i : '') + '.md';
+    if (!taken.has(key(suggested))) return suggested;
+  }
+}
 
 const FRONT_MATTER = /^---[ \t]*\n([^]*?)\n(?:---|\.\.\.)[ \t]*(?:\n|$)/;
 
@@ -48,9 +67,9 @@ export function previewLine(text: string): string {
  */
 export function listRecent(kept: readonly KeptDoc[], current: DocId): Recent[] {
   return kept
-    .filter((doc) => doc.id !== current && (doc.text !== '' || doc.file.handle !== null))
+    .filter((doc) => doc.id !== current && (doc.text !== '' || doc.file.handle !== null || doc.originalName || doc.edited))
     .sort((a, b) => b.keptAt - a.keptAt)
-    .map((doc) => ({ id: doc.id, name: doc.file.name, keptAt: doc.keptAt, preview: previewLine(doc.text), elsewhere: doc.elsewhere }));
+    .map(({ text, file, ...doc }) => ({ ...doc, name: file.name, preview: previewLine(text) }));
 }
 
 const MINUTE = 60_000;

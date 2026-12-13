@@ -1,5 +1,5 @@
 // Paper: the LaTeX article look. New Computer Modern, numbered sections, centred title.
-#set text(font: "New Computer Modern", size: 11pt, lang: "en")
+#set text(font: "New Computer Modern", size: 11pt)
 #set par(justify: true, leading: 0.55em, spacing: 0.55em, first-line-indent: 1.5em)
 #set page(numbering: "1", number-align: center)
 #set page(header: context if here().page() > 1 { align(center, text(size: 0.9em, smallcaps(running-head("[month repr:long] [day padding:none], [year]")))) })

@@ -1,6 +1,6 @@
 // Modern: IBM Plex Sans, ragged right, open spacing, tinted code and table header.
 #let accent = rgb("#0b5cad")
-#set text(font: "IBM Plex Sans", size: 10.5pt, lang: "en", hyphenate: false)
+#set text(font: "IBM Plex Sans", size: 10.5pt, hyphenate: false)
 #set par(justify: false, leading: 0.78em, spacing: 1.15em)
 #set page(
   header: context if here().page() > 1 {

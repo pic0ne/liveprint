@@ -1,5 +1,11 @@
 import { type ImagePath, imagePath } from '../images';
+import { rightToLeft } from '../markdown/direction';
+import { languageTag } from '../markdown/language';
 import { markdownParser } from '../markdown/parser';
+import {
+  alignments, childrenOf, collectDefinitions, entity, FOOTNOTE_LABEL, frontFields, linkTarget, MARKS, named, normalizeLabel,
+  MAX_TABLE_CELLS, PRINT_COLUMNS, type Ref, sectionLinks, TABLE_LIMIT, tableCells,
+} from '../markdown/structure';
 import { mathPieces } from './mathText';
 
 type SyntaxNode = ReturnType<typeof markdownParser.parse>['topNode'];
@@ -23,6 +29,7 @@ export interface Converted {
   pieces: TextPiece[];
   /** Every local image the Markdown references, in document order, each once, whether it is available or not. */
   images: ImagePath[];
+  hasTables?: boolean;
   /** The Markdown of each image shown, in document order, which is the order of their marks on the pages. */
   shownImages: ShownImage[];
   /** The rejected formulas the Markdown has, shown as typed, in document order. */
@@ -40,6 +47,7 @@ export interface CalendarDate {
 
 /** The front matter's title, authors and date, as plain text, for the prelude and the PDF's metadata. */
 export interface FrontMatter {
+  language?: string;
   title: string | null;
   authors: string[];
   /** A date written `YYYY-MM-DD`, with or without a time, or else the text as written. */
@@ -57,18 +65,13 @@ export interface ShownImage extends Span {
   path: ImagePath;
 }
 
-/** A link reference definition's URL, and where it starts in the Markdown. */
-interface Ref {
-  url: string;
-  from: number;
-}
-
 interface Doc {
   src: string;
   refs: ReadonlyMap<string, Ref>;
   pieces: TextPiece[];
   available: ReadonlySet<ImagePath>;
   images: Set<ImagePath>;
+  hasTables?: boolean;
   shownImages: ShownImage[];
   rejected: Pick<ReadonlySet<MathCall>, 'has'>;
   typedMath: MathCall[];
@@ -83,6 +86,7 @@ interface Doc {
   inHeading: boolean;
   /** Whether the document has a table of contents. */
   hasContents: boolean;
+  sections: ReturnType<typeof sectionLinks>;
 }
 
 type Emit = (node: SyntaxNode, doc: Doc) => string;
@@ -113,13 +117,6 @@ function shown(doc: Doc, from: number, text: string): string {
   return text;
 }
 const verbatim = (doc: Doc, from: number, to: number) => shown(doc, from, doc.src.slice(from, to));
-const childrenOf = (node: SyntaxNode): SyntaxNode[] => {
-  const out: SyntaxNode[] = [];
-  for (let c = node.firstChild; c; c = c.nextSibling) out.push(c);
-  return out;
-};
-const named = (node: SyntaxNode, name: string) => childrenOf(node).filter((c) => c.name === name);
-
 function inline(node: SyntaxNode, doc: Doc, from = node.from, to = node.to): string {
   let out = '';
   let pos = from;
@@ -163,19 +160,18 @@ function inlineBetweenMarks(node: SyntaxNode, doc: Doc): string {
   return inline(node, doc, open?.to ?? node.from, close?.from ?? node.to);
 }
 
-function normalizeLabel(label: string): string {
-  return label.slice(1, -1).trim().replace(/\s+/g, ' ').toLowerCase();
+function link(doc: Doc, url: string, body: string): string {
+  const target = url.trim().replace(/^<|>$/g, '');
+  if (target.startsWith('#')) {
+    const section = doc.sections?.find(target);
+    return section ? `#link(<liveprint-heading-${section.number}>)[${body}];` : body;
+  }
+  const destination = linkTarget(target);
+  return destination ? `#link(${str(destination)})[${body}];` : body;
 }
 
-function linkTarget(url: string): string {
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
-  if (/^www\./i.test(url)) return `https://${url}`;
-  if (/^[^\s@/]+@[^\s@/]+\.[^\s@/]+$/.test(url)) return `mailto:${url}`;
-  return url;
-}
-
-function link(url: string, body: string): string {
-  return url.trim() === '' ? body : `#link(${str(linkTarget(url.trim()))})[${body}];`;
+function directed(node: SyntaxNode, doc: Doc, body: string): string {
+  return rightToLeft(slice(node, doc)) ? `#text(dir: rtl)[${body}]` : body;
 }
 
 function heading(level: number): Emit {
@@ -184,7 +180,9 @@ function heading(level: number): Emit {
     doc.inHeading = true;
     const body = inline(node, doc);
     doc.inHeading = outer;
-    return `#heading(level: ${level})[${body}]`;
+    const anchor = doc.sections?.get(node.from);
+    const label = anchor ? `<liveprint-heading-${anchor.number}>` : '';
+    return directed(node, doc, `#heading(level: ${level})[${body}]${label}`);
   };
 }
 
@@ -207,63 +205,115 @@ function list(node: SyntaxNode, doc: Doc): string {
   return `#${node.name === 'OrderedList' ? 'enum' : 'list'}(${args.join(', ')})${bodies.join('')}`;
 }
 
-function tableRow(row: SyntaxNode, doc: Doc, columns: number): string[] {
-  const kids = childrenOf(row);
-  const cells: (SyntaxNode | null)[] = [];
-  let current: SyntaxNode | null = null;
-  for (const kid of kids) {
-    if (kid.name === 'TableDelimiter') {
-      cells.push(current);
-      current = null;
-    } else if (kid.name === 'TableCell') {
-      current = kid;
-    }
+type Row = (SyntaxNode | null)[];
+
+// Choose a representative word rather than just counting characters. Typst measures it in the actual typeface.
+function approximateWidth(value: string) {
+  let width = 0;
+  for (const ch of value) {
+    if (/[ilI.,!':;| ]/.test(ch)) width += 0.28;
+    else if (/[WM@%]|[\u2e80-\uffff]/.test(ch)) width += 0.95;
+    else if (/[A-Z]/.test(ch)) width += 0.7;
+    else width += 0.53;
   }
-  cells.push(current);
-  if (kids[0]?.name === 'TableDelimiter' && kids[0].from === row.from) cells.shift();
-  const last = kids[kids.length - 1];
-  if (last?.name === 'TableDelimiter' && last.to === row.to) cells.pop();
-  return Array.from({ length: columns }, (_, i) => {
-    const cell = cells[i];
-    return `[${cell ? inline(cell, doc) : ''}]`;
-  });
+  return width;
 }
 
-function table(node: SyntaxNode, doc: Doc): string {
-  const header = node.getChild('TableHeader');
-  const rule = childrenOf(node).find((c) => c.name === 'TableDelimiter');
-  if (!header || !rule) return paragraphFallback(node, doc);
-  const aligns = slice(rule, doc)
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((spec) => {
-      const s = spec.trim();
-      return s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left';
-    });
-  const columns = aligns.length;
-  const head = tableRow(header, doc, columns).join(', ');
-  const rows = named(node, 'TableRow').map((r) => tableRow(r, doc, columns).join(', '));
+interface WordSample { row: number; line: string; word: string; width: number }
+
+/** One longer identifier in a ledger shouldn't change every column on every page. Let the widest
+ * one percent of a well-populated column use their own cell width when close to its normal range.
+ * Substantially wider values and sparse columns still get the full fitting pass. */
+function fitOutliers(
+  sample: { values: WordSample[]; wordWidth: number; word: string; line: string }, rows: string[][], column: number,
+) {
+  const { values } = sample;
+  if (values.length < 100) return;
+  const widths = values.map(({ width }) => width).sort((a, b) => b - a);
+  const common = widths[Math.min(32, Math.floor(widths.length / 100))]!;
+  if (common === sample.wordWidth || common < 3 || sample.wordWidth > common * 1.6) return;
+  sample.word = values.find(({ width }) => width === common)!.word;
+  sample.wordWidth = common;
+  sample.line = '';
+  for (const { row, width, line } of values) {
+    if (width > common) {
+      const cells = rows[row]!;
+      cells[column] = `[#fit-outlier${cells[column]}]`;
+    } else if (line.length > sample.line.length) sample.line = line;
+  }
+}
+
+/** Give Typst a bounded sample of the printed text to measure, irrespective of how many rows the table has. */
+function tableGroup(records: Row[], aligns: string[], indices: number[], doc: Doc): string {
+  const columns = indices.length;
+  const samples = indices.map(() => ({ label: '', word: '', line: '', labelWidth: 0, wordWidth: 0, values: [] as WordSample[] }));
+  const rows = records.map((row, i) => indices.map((column, j) => {
+    const cell = row[column];
+    const start = doc.pieces.length;
+    const number = i ? String(i) : 'Row';
+    const body = column === -1 ? number : cell ? inline(cell, doc) : '';
+    const sample = samples[j]!;
+    let value = column === -1 ? number : '';
+    for (let k = start; k < doc.pieces.length; k++) {
+      const piece = doc.pieces[k]!;
+      if (!piece.aside) value += piece.text;
+    }
+    value = value.trim();
+    const key = i ? 'word' : 'label';
+    const size = i ? 'wordWidth' : 'labelWidth';
+    let word = '', widest = 0;
+    for (const token of value.split(/\s+/)) {
+      const width = approximateWidth(token);
+      if (width > widest) { widest = width; word = token; }
+    }
+    if (widest > sample[size]) { sample[size] = widest; sample[key] = word; }
+    if (records.length > 100 && value) sample.values.push({ row: i, line: value, word, width: i ? widest : 0 });
+    if (value.length > sample.line.length) sample.line = value;
+    return `[${body}]`;
+  }));
+  const fit = columns >= 6 || samples.some(({ labelWidth, wordWidth }) => Math.max(labelWidth, wordWidth) > 12) ||
+    samples.reduce((n, { labelWidth, wordWidth }) => n + Math.max(labelWidth, wordWidth), 0) > 26;
+  if (fit) samples.forEach((sample, j) => fitOutliers(sample, rows, j));
+  const hint = (s: string) => str(s.slice(0, 64).replace(/[\ud800-\udbff]$/, ''));
+  const sizes = samples.map(({ label, word, line }) => `(${hint(label)}, ${hint(word)}, ${hint(line)})`);
+  const align = indices.map((index) => aligns[index] ?? 'right');
+  const cells = rows.map((row) => row.join(', '));
+  if (fit) return `#fit-table((${sizes.join(', ')},), align: (${align.join(', ')},),\n  ${cells.join(',\n  ')},\n)`;
   return [
-    `#table(columns: ${columns}, align: (${aligns.join(', ')},),`,
-    `  table.hline(), table.header(${head}), table.hline(),`,
-    ...rows.map((r) => `  ${r},`),
+    `#table(columns: ${columns}, align: (${align.join(', ')},),`,
+    `  table.hline(), table.header(${cells[0]}), table.hline(),`,
+    ...cells.slice(1).map((r) => `  ${r},`),
     `  table.hline(),`,
     `)`,
   ].join('\n');
 }
 
-const ENTITIES: Record<string, string> = {
-  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '©', reg: '®', trade: '™',
-  mdash: '—', ndash: '–', hellip: '…', laquo: '«', raquo: '»', times: '×', middot: '·', deg: '°',
-};
+function table(node: SyntaxNode, doc: Doc): string {
+  const header = node.getChild('TableHeader');
+  const rule = node.getChild('TableDelimiter');
+  if (!header || !rule) return paragraphFallback(node, doc);
+  doc.hasTables = true;
+  const aligns = alignments(slice(rule, doc));
+  const rows = [header, ...named(node, 'TableRow')];
+  if (rows.length * aligns.length > MAX_TABLE_CELLS) {
+    // Keep references for a source save, but never allocate or silently truncate this grid in a PDF.
+    for (const row of rows) for (const cell of tableCells(row)) if (cell) inline(cell, doc);
+    return `#panic(${str(TABLE_LIMIT)})`;
+  }
+  const records = rows.map(tableCells);
+  const indices = aligns.map((_, i) => i);
+  if (aligns.length <= PRINT_COLUMNS) return tableGroup(records, aligns, indices, doc);
 
-function entity(raw: string): string {
-  const body = raw.slice(1, -1);
-  const code = body.startsWith('#x') || body.startsWith('#X') ? parseInt(body.slice(2), 16) : body.startsWith('#') ? parseInt(body.slice(1), 10) : NaN;
-  if (Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) return String.fromCodePoint(code);
-  return ENTITIES[body] ?? raw;
+  // Keep the table intact in Markdown. A short key makes each printed group understandable on its own.
+  // Never multiply a large cell, a picture or a footnote across groups. Use row numbers in that case.
+  const key = records.every(([cell]) => cell && cell.to - cell.from <= 96 && !/[!\[]/.test(slice(cell, doc))) ? 0 : -1;
+  if (key === 0) indices.shift();
+  const width = Math.ceil(indices.length / Math.ceil(indices.length / (PRINT_COLUMNS - 1)));
+  const groups = [];
+  for (let i = 0; i < indices.length; i += width) {
+    groups.push(tableGroup(records, aligns, [key, ...indices.slice(i, i + width)], doc));
+  }
+  return groups.join('\n\n');
 }
 
 const textBlock = (doc: Doc, from: number, to: number) => defuseLineStart(escapeText(verbatim(doc, from, to).trim()));
@@ -378,21 +428,21 @@ export const datetime = ({ year, month, day }: CalendarDate) => `datetime(year: 
  * to format. Other keys print nothing.
  */
 const frontMatter: Emit = (node, doc) => {
-  const fields = new Map<string, SyntaxNode[]>();
-  let key = '';
-  for (const child of childrenOf(node)) {
-    if (child.name === 'FrontMatterKey') fields.set((key = slice(child, doc)), []);
-    else if (child.name === 'FrontMatterValue') fields.get(key)?.push(child);
-  }
+  const fields = frontFields(node, doc.src);
   // A title over several lines, as a block scalar writes it, is one line of text.
   const title = fields.get('title') ?? [];
   const authors = fields.get('author') ?? [];
   const [date] = fields.get('date') ?? [];
-  if (title.length === 0 && authors.length === 0 && !date) return '';
   const text = (n: SyntaxNode) => slice(n, doc);
+  const [lang] = fields.get('lang') ?? [];
+  const language = lang && languageTag(text(lang));
+  const visible = title.length > 0 || authors.length > 0 || !!date;
+  if (!visible && !language) return '';
   const printed = (n: SyntaxNode) => `[${textBlock(doc, n.from, n.to)}]`;
   const calendar = date ? calendarDate(text(date)) : null;
   doc.frontMatter = { title: title.length > 0 ? title.map(text).join(' ') : null, authors: authors.map(text), date: calendar ?? (date ? text(date) : null) };
+  if (language) doc.frontMatter.language = language;
+  if (!visible) return '';
   const args = [
     `title: ${title.length > 0 ? `[${title.map((n) => textBlock(doc, n.from, n.to)).join(' ')}]` : 'none'}`,
     `authors: (${authors.map((a) => `${printed(a)},`).join(' ')})`,
@@ -412,7 +462,6 @@ function aside(doc: Doc, print: () => string): string {
 }
 
 const footnoteLabel = (node: SyntaxNode, doc: Doc) => FOOTNOTE_LABEL.exec(slice(node, doc))![1]!.toLowerCase();
-const FOOTNOTE_LABEL = /^\[\^([^\]]+)\]/;
 
 /**
  * A footnote prints its definition where the first reference to it is; a later reference repeats its number. A
@@ -452,17 +501,13 @@ const tableOfContents: Emit = (node, doc) => {
   return `#outline(depth: ${CONTENTS_DEPTH})`;
 };
 
-const MARKS = new Set([
-  'ListMark', 'QuoteMark', 'HeaderMark', 'EmphasisMark', 'CodeMark', 'CodeInfo', 'LinkMark', 'LinkLabel', 'LinkTitle',
-  'TaskMarker', 'StrikethroughMark', 'TableDelimiter', 'MathMark', 'FrontMatterMark', 'FrontMatterKey', 'FrontMatterValue', 'FootnoteLabel',
-]);
-
 const EMITTERS: Record<string, Emit> = {
   Document: (node, doc) => blocks(childrenOf(node), doc),
   FrontMatter: frontMatter,
   FootnoteDefinition: drop,
   TableOfContents: tableOfContents,
-  Paragraph: (node, doc) => blockImages(node, doc) ?? inline(node, doc),
+  PageBreak: () => '#pagebreak(weak: true)',
+  Paragraph: (node, doc) => blockImages(node, doc) ?? directed(node, doc, inline(node, doc)),
   ATXHeading1: heading(1), ATXHeading2: heading(2), ATXHeading3: heading(3),
   ATXHeading4: heading(4), ATXHeading5: heading(5), ATXHeading6: heading(6),
   SetextHeading1: heading(1), SetextHeading2: heading(2),
@@ -491,6 +536,10 @@ const EMITTERS: Record<string, Emit> = {
   Emphasis: (node, doc) => `#emph[${inline(node, doc)}];`,
   StrongEmphasis: (node, doc) => `#strong[${inline(node, doc)}];`,
   Strikethrough: (node, doc) => `#strike[${inline(node, doc)}];`,
+  Underline: (node, doc) => `#underline[${inline(node, doc)}];`,
+  Highlight: (node, doc) => `#highlight[${inline(node, doc)}];`,
+  Superscript: (node, doc) => `#super[${inline(node, doc)}];`,
+  Subscript: (node, doc) => `#sub[${inline(node, doc)}];`,
   InlineCode: (node, doc) => {
     const [open, close] = named(node, 'CodeMark');
     let from = open?.to ?? node.from;
@@ -501,17 +550,17 @@ const EMITTERS: Record<string, Emit> = {
   InlineMath: (node, doc) => `${math(node, doc)};`,
   Link: (node, doc) => {
     const url = node.getChild('URL');
-    if (url) return link(slice(url, doc), inlineBetweenMarks(node, doc));
+    if (url) return link(doc, slice(url, doc), inlineBetweenMarks(node, doc));
     const label = node.getChild('LinkLabel');
     const target = doc.refs.get(normalizeLabel(label ? slice(label, doc) : `[${doc.src.slice(node.from + 1, node.to - 1)}]`));
-    return target === undefined ? escapeText(verbatim(doc, node.from, node.to)) : link(target.url, inlineBetweenMarks(node, doc));
+    return target === undefined ? escapeText(verbatim(doc, node.from, node.to)) : link(doc, target.url, inlineBetweenMarks(node, doc));
   },
   Image: (node, doc) => {
     const target = imageTarget(node, doc);
     const path = target && local(target, doc);
     return path ? `#box(${image(node, doc, path)});` : inlineBetweenMarks(node, doc);
   },
-  URL: (node, doc) => link(slice(node, doc), escapeText(verbatim(doc, node.from, node.to))),
+  URL: (node, doc) => link(doc, slice(node, doc), escapeText(verbatim(doc, node.from, node.to))),
   Autolink: (node, doc) => {
     const url = node.getChild('URL');
     return url ? emit(url, doc) : escapeText(verbatim(doc, node.from, node.to));
@@ -531,36 +580,6 @@ function emit(node: SyntaxNode, doc: Doc): string {
   return emitter ? emitter(node, doc) : paragraphFallback(node, doc);
 }
 
-/** The blocks that hold other blocks, which is where link reference and footnote definitions can be. */
-const CONTAINERS = new Set(['Document', 'Blockquote', 'BulletList', 'OrderedList', 'ListItem', 'FootnoteDefinition']);
-
-/**
- * Link reference definitions by their normalised label, footnote definitions by their folded label, and whether there
- * is a table of contents. The first of two definitions with one label wins. One walk, which never enters a leaf block.
- */
-function collectDefinitions(root: SyntaxNode, src: string): { refs: Map<string, Ref>; footnotes: Map<string, SyntaxNode>; hasContents: boolean } {
-  const refs = new Map<string, Ref>();
-  const footnotes = new Map<string, SyntaxNode>();
-  let hasContents = false;
-  root.cursor().iterate((n) => {
-    if (n.name === 'TableOfContents') hasContents = true;
-    if (n.name === 'LinkReference') {
-      const label = n.node.getChild('LinkLabel');
-      const url = n.node.getChild('URL');
-      if (label && url) {
-        const key = normalizeLabel(src.slice(label.from, label.to));
-        const text = src.slice(url.from, url.to);
-        if (!refs.has(key)) refs.set(key, { url: text.replace(/^<|>$/g, ''), from: url.from + (text.startsWith('<') ? 1 : 0) });
-      }
-    } else if (n.name === 'FootnoteDefinition') {
-      const label = FOOTNOTE_LABEL.exec(src.slice(n.from, n.to))![1]!.toLowerCase();
-      if (!footnotes.has(label)) footnotes.set(label, n.node);
-    }
-    return CONTAINERS.has(n.name);
-  });
-  return { refs, footnotes, hasContents };
-}
-
 /**
  * Markdown to the Typst document body, the Markdown text it shows, and the local images it references. Images in
  * `available` are typeset from `/images/<path>`, and formulas whose call is in `rejected` show as typed. Pure and
@@ -575,7 +594,10 @@ export function convert(
   const src = markdown.replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD');
   const root = markdownParser.parse(src).topNode;
   const { refs, footnotes, hasContents } = collectDefinitions(root, src);
-  const doc: Doc = { src, refs, pieces: [], available, images: new Set(), shownImages: [], rejected, typedMath: [], frontMatter: null, footnotes, noted: new Map(), inFootnote: false, inHeading: false, hasContents };
+  const doc: Doc = {
+    src, refs, pieces: [], available, images: new Set(), shownImages: [], rejected, typedMath: [], frontMatter: null,
+    footnotes, noted: new Map(), inFootnote: false, inHeading: false, hasContents, sections: sectionLinks(root, src, refs),
+  };
   const typst = `${emit(root, doc)}\n`;
-  return { typst, pieces: doc.pieces, images: [...doc.images], shownImages: doc.shownImages, typedMath: doc.typedMath, frontMatter: doc.frontMatter };
+  return { typst, pieces: doc.pieces, images: [...doc.images], hasTables: doc.hasTables, shownImages: doc.shownImages, typedMath: doc.typedMath, frontMatter: doc.frontMatter };
 }

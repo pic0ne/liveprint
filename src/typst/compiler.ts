@@ -16,7 +16,7 @@ export async function createCompiler(assets: CompilerAssets): Promise<TypstCompi
   const fs = new MemoryAccessModel();
   const compiler = createTypstCompiler();
   await compiler.init({
-    getModule: () => assets.wasm,
+    getModule: () => ({ module_or_path: assets.wasm }),
     beforeBuild: [
       loadFonts(assets.fonts, { assets: false }),
       withAccessModel(fs),

@@ -90,7 +90,7 @@ export class PageRaster {
 
   static async create(): Promise<PageRaster> {
     const renderer = createTypstRenderer();
-    await renderer.init({ getModule: () => rendererWasm });
+    await renderer.init({ getModule: () => ({ module_or_path: rendererWasm }) });
     return new PageRaster(renderer, await openSession(renderer));
   }
 
@@ -135,6 +135,8 @@ export class PageRaster {
   #render(index: number, dataSelection: { body: boolean; semantics: boolean }) {
     return this.#renderer.renderCanvas({
       renderSession: this.#session,
+      // The pinned renderer warns once about a canvas without a body, but
+      // its WASM still requires the context even for metadata-only calls.
       canvas: this.#context as unknown as CanvasRenderingContext2D,
       pageOffset: index,
       dataSelection,

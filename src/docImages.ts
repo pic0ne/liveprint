@@ -1,4 +1,4 @@
-import { freeName, IMAGE_TYPES, type ImagePath, logoPath, withExtension } from './images';
+import { fileKey, freeName, IMAGE_TYPES, type ImagePath, logoPath, withExtension } from './images';
 import type { Bytes, ToWorker } from './protocol';
 
 /** An SVG is drawn this many pixels along its longer side, enough for a column on a 2x display. */
@@ -96,7 +96,7 @@ export class WorkerImages {
   }
 }
 
-async function sameBytes(a: Blob, b: Blob): Promise<boolean> {
+export async function sameBytes(a: Blob, b: Blob): Promise<boolean> {
   if (a.size !== b.size) return false;
   const [x, y] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]).then((buffers) => buffers.map((buffer) => new Uint8Array(buffer)));
   return x!.every((byte, i) => byte === y![i]);
@@ -112,11 +112,19 @@ export interface Added {
 export async function addImages(files: readonly File[], images: ReadonlyMap<ImagePath, Blob>): Promise<Added> {
   const next = new Map(images);
   const paths: ImagePath[] = [];
+  const taken = new Set([...images.keys()].map((path) => fileKey(path.split('/')[0]!)));
   for (const file of files.filter((f) => IMAGE_TYPES.has(f.type))) {
-    const same = new Set<ImagePath>();
-    for (const [path, blob] of next) if (await sameBytes(blob, file)) same.add(path);
-    const path = freeName(withExtension(file.name, file.type), (p) => next.has(p) && !same.has(p));
+    const candidates: ImagePath[] = [];
+    let path = freeName(withExtension(file.name, file.type), (p) => {
+      if (!taken.has(fileKey(p))) return false;
+      if (next.get(p)?.size === file.size) candidates.push(p);
+      return true;
+    });
+    for (const candidate of candidates) {
+      if (await sameBytes(next.get(candidate)!, file)) { path = candidate; break; }
+    }
     if (!next.has(path)) next.set(path, file);
+    taken.add(fileKey(path));
     paths.push(path);
   }
   return { images: next, paths };

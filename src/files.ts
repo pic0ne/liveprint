@@ -1,5 +1,7 @@
-import { type Doc, type DocFile, isMarkdown } from './doc';
-import { IMAGE_TYPES, type ImagePath, imagePath } from './images';
+import { type Doc, type DocFile, editorText } from './doc';
+import { sameBytes } from './docImages';
+import { conflictingFile, imageFile, IMAGE_TYPES, type ImagePath, imagePath } from './images';
+import { canOpen, detect, EPUB, FLAT_ODS, FLAT_ODT, type Format, ODS, ODT, OPEN_TYPES, WORD, XLSX } from './interop/detect';
 
 // The parts of the File System Access API that liveprint uses and TypeScript's DOM library lacks. Chromium only.
 interface FilePickerType {
@@ -12,7 +14,7 @@ declare global {
   interface Window {
     showOpenFilePicker?(options: { types: FilePickerType[] }): Promise<FileSystemFileHandle[]>;
     showSaveFilePicker?(options: { suggestedName: string; types: FilePickerType[]; startIn?: FileSystemHandle }): Promise<FileSystemFileHandle>;
-    showDirectoryPicker?(options: { mode: 'readwrite'; startIn?: FileSystemHandle }): Promise<FileSystemDirectoryHandle>;
+    showDirectoryPicker?(options: { mode: 'read' | 'readwrite'; startIn?: FileSystemHandle }): Promise<FileSystemDirectoryHandle>;
   }
   interface FileSystemHandle {
     queryPermission?(descriptor: Mode): Promise<Permission>;
@@ -26,6 +28,14 @@ declare global {
 }
 
 const MARKDOWN: FilePickerType[] = [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'] } }];
+const DOCUMENTS: FilePickerType[] = [{
+  description: OPEN_TYPES,
+  accept: { ...MARKDOWN[0]!.accept, 'text/plain': ['.txt'], 'application/pdf': ['.pdf'], [WORD]: ['.docx'], 'application/msword': ['.doc'],
+    [ODT]: ['.odt'], [FLAT_ODT]: ['.fodt'], [EPUB]: ['.epub'], 'application/rtf': ['.rtf'], 'text/html': ['.html', '.htm'],
+    [XLSX]: ['.xlsx'], 'application/vnd.ms-excel': ['.xls'], [ODS]: ['.ods'], [FLAT_ODS]: ['.fods'],
+    'text/csv': ['.csv'], 'text/tab-separated-values': ['.tsv'], 'application/zip': ['.zip'],
+    'image/jpeg': ['.jpg', '.jpeg'], 'image/png': ['.png'], 'image/webp': ['.webp'] },
+}];
 
 /** A cancelled picker rejects with AbortError. */
 const cancelled = (error: unknown) => error instanceof DOMException && error.name === 'AbortError';
@@ -38,39 +48,58 @@ export function download(name: string, blob: Blob): void {
   setTimeout(() => URL.revokeObjectURL(a.href));
 }
 
-const NO_IMAGES = { folder: null, savedImages: new Set<ImagePath>() };
+const bytesOf = async (blob: Blob) => new Uint8Array(await new Response(blob.stream()).arrayBuffer());
+const utf8 = async (file: File) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await bytesOf(file));
 
-async function read(handle: FileSystemFileHandle): Promise<Doc> {
-  const text = await (await handle.getFile()).text();
-  return { text, file: { name: handle.name, handle, saved: text, ...NO_IMAGES }, images: new Map() };
+export interface ToImport {
+  input: File;
+  format: Exclude<Format, 'markdown'>;
+  images: ReadonlyMap<ImagePath, Blob>;
 }
 
-/** Without the API: the opened file is read, and saving it again is a download. */
-async function readCopy(file: File): Promise<Doc> {
-  const text = await file.text();
-  return { text, file: { name: file.name, handle: null, saved: text, ...NO_IMAGES }, images: new Map() };
+/** Re-read only the bytes the user received. In particular, do not match an old HTML reference
+ * against a new picture in the edited draft, or inherit any local filesystem handles. */
+export async function importOriginal(input: File): Promise<ToImport> {
+  const format = detect(input, await bytesOf(input.slice(0, 1024)));
+  return { input, format: format === 'markdown' ? 'text' : format, images: new Map() };
 }
 
-/** Asks for a Markdown file. Null when the user cancels. */
-export async function openFile(): Promise<Doc | null> {
+/** Only text files are opened in place. A converted document never gets the original's write handle. */
+async function readCopy(file: File, handle: FileSystemFileHandle | null, images = new Map<ImagePath, Blob>()): Promise<Doc | ToImport> {
+  const format = detect(file, await bytesOf(file.slice(0, 1024)));
+  if (format !== 'markdown') return { input: file, format, images };
+  const raw = await bytesOf(file);
+  let saved: string;
+  try { saved = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw); }
+  catch { return { input: file, format: 'text', images }; }
+  if (saved.includes('\0')) throw new Error('This looks like a binary file. Open a Markdown or plain text document.');
+  return { text: editorText(saved), file: { name: file.name, handle, saved, folder: null, savedImages: new Set(images.keys()) }, images };
+}
+
+/** Asks for a supported document. Null when the user cancels. */
+export async function openFile(): Promise<Doc | ToImport | null> {
   if (window.showOpenFilePicker) {
     try {
-      const [handle] = await window.showOpenFilePicker({ types: MARKDOWN });
-      return handle ? await read(handle) : null;
+      const [handle] = await window.showOpenFilePicker({ types: DOCUMENTS });
+      return handle ? await readCopy(await handle.getFile(), handle) : null;
     } catch (error) {
       if (cancelled(error)) return null;
       throw error;
     }
   }
-  const file = await pickFile('.md,.markdown,text/markdown,text/plain');
-  return file ? readCopy(file) : null;
+  const file = await pickFile(Object.entries(DOCUMENTS[0]!.accept).flatMap(([mime, extensions]) => [...extensions, mime]).join(','));
+  return file ? readCopy(file, null) : null;
 }
 
 /** Asks for one file through a file input, of the types `accept` lists. Null when the user cancels. */
-export function pickFile(accept: string): Promise<File | null> {
-  const input = Object.assign(document.createElement('input'), { type: 'file', accept });
+export async function pickFile(accept: string): Promise<File | null> {
+  return (await pickFiles(accept, false))?.[0] ?? null;
+}
+
+export function pickFiles(accept: string, multiple = true): Promise<File[] | null> {
+  const input = Object.assign(document.createElement('input'), { type: 'file', accept, multiple });
   return new Promise((resolve) => {
-    input.addEventListener('change', () => resolve(input.files?.[0] ?? null));
+    input.addEventListener('change', () => resolve([...(input.files ?? [])]));
     input.addEventListener('cancel', () => resolve(null));
     input.click();
   });
@@ -86,8 +115,13 @@ async function mayWrite(handle: FileSystemHandle): Promise<boolean> {
 
 async function writeFile(handle: FileSystemFileHandle, data: string | Blob): Promise<void> {
   const writable = await handle.createWritable();
-  await writable.write(data);
-  await writable.close();
+  try {
+    await writable.write(data);
+    await writable.close();
+  } catch (error) {
+    await writable.abort().catch(() => {});
+    throw error;
+  }
 }
 
 const notFound = (error: unknown) => error instanceof DOMException && (error.name === 'NotFoundError' || error.name === 'TypeMismatchError');
@@ -105,6 +139,7 @@ async function folderOf(folder: FileSystemDirectoryHandle, path: ImagePath, crea
 export async function readImages(folder: FileSystemDirectoryHandle, paths: readonly ImagePath[]): Promise<Map<ImagePath, File>> {
   const found = new Map<ImagePath, File>();
   for (const path of paths) {
+    if (!imageFile(path)) continue;
     try {
       const { dir, name } = await folderOf(folder, path, false);
       found.set(path, await (await dir.getFileHandle(name)).getFile());
@@ -120,10 +155,24 @@ export async function imagesAllowed(folder: FileSystemDirectoryHandle, paths: re
   return (await allowed(folder, 'read')) ? readImages(folder, paths) : new Map();
 }
 
+/** Check the entire set before changing anything. An imported file may call its first picture "image1.png" too. */
 async function writeImages(folder: FileSystemDirectoryHandle, paths: readonly ImagePath[], images: ReadonlyMap<ImagePath, Blob>): Promise<void> {
+  const conflict = (name: string) => new Error(`A different file already uses “${name}”. Save in a separate folder or export Markdown & images as a ZIP.`);
+  const used = conflictingFile(paths);
+  if (used) throw new Error(`Two image paths conflict at “${used}”. Rename one of them before saving.`);
+  if (paths.some((path) => !imageFile(path))) throw new Error('Save images with a supported file extension.');
+  const found = await readImages(folder, paths);
   for (const path of paths) {
+    const previous = found.get(path);
+    if (previous && !await sameBytes(previous, images.get(path)!)) throw conflict(path);
+  }
+  for (const path of paths) {
+    if (found.has(path)) continue;
     const { dir, name } = await folderOf(folder, path, true);
-    await writeFile(await dir.getFileHandle(name, { create: true }), images.get(path)!);
+    const handle = await dir.getFileHandle(name, { create: true });
+    const current = await handle.getFile();
+    if (current.size && !await sameBytes(current, images.get(path)!)) throw conflict(path);
+    if (!current.size) await writeFile(handle, images.get(path)!);
   }
 }
 
@@ -160,7 +209,7 @@ async function folderToWrite(file: DocFile, unsaved: readonly ImagePath[]): Prom
 export async function diskText(file: DocFile): Promise<string | null> {
   if (!file.handle || !(await allowed(file.handle, 'read'))) return null;
   try {
-    return await (await file.handle.getFile()).text();
+    return await utf8(await file.handle.getFile());
   } catch (error) {
     if (notFound(error)) return null;
     throw error;
@@ -185,22 +234,23 @@ export async function saveFile(
   text: string,
   file: DocFile,
   images: ReadonlyMap<ImagePath, Blob>,
-  referenced: readonly ImagePath[],
+  paths: () => Promise<readonly ImagePath[]>,
   as: boolean,
   overwrite: () => boolean,
 ): Promise<DocFile | null> {
-  const unsaved = unsavedImages(file, images, referenced);
   if (!as && file.handle) {
+    const unsaved = unsavedImages(file, images, await paths());
     const folder = await folderToWrite(file, unsaved);
     if (await mayWrite(file.handle)) {
       const disk = await diskText(file);
       if (disk !== null && disk !== file.saved && !overwrite()) return null;
-      await writeFile(file.handle, text);
       if (folder) await writeImages(folder, unsaved, images);
+      await writeFile(file.handle, text);
       return withSaved({ ...file, saved: text, folder: folder ?? file.folder }, folder ? unsaved : []);
     }
   }
   if (!window.showSaveFilePicker) {
+    const unsaved = unsavedImages(file, images, await paths());
     download(file.name, new Blob([text], { type: 'text/markdown' }));
     for (const path of unsaved) download(path.split('/').pop()!, images.get(path)!);
     return withSaved({ ...file, saved: text }, unsaved);
@@ -212,18 +262,20 @@ export async function saveFile(
     if (cancelled(error)) return null;
     throw error;
   }
-  await writeFile(handle, text);
+  if (/\.(?:pdf|zip|docx?|html?|epub|f?od[ts]|xls[xm]?|rtf|csv|tsv|png|jpe?g|gif|webp|svg)$/i.test(handle.name)) {
+    throw new Error('Save Markdown with a .md extension so it cannot replace a different kind of document.');
+  }
   // The picker took the click, so the folder is kept only if the new file is right in it and writing it is allowed.
   const folder = file.folder && (await file.folder.resolve(handle))?.length === 1 ? file.folder : null;
   const saved: DocFile = { name: handle.name, handle, saved: text, folder, savedImages: folder ? file.savedImages : new Set() };
-  if (!folder || !(await allowed(folder, 'readwrite'))) return saved;
-  const toWrite = unsavedImages(saved, images, referenced);
-  await writeImages(folder, toWrite, images);
+  const toWrite = folder && await allowed(folder, 'readwrite') ? unsavedImages(saved, images, await paths()) : [];
+  if (folder) await writeImages(folder, toWrite, images);
+  await writeFile(handle, text);
   return withSaved(saved, toWrite);
 }
 
 /** Without the API: every file in a folder the user chooses, by its path inside that folder. Null when cancelled. */
-function pickFolderFiles(): Promise<Map<string, File> | null> {
+export function pickFolderFiles(): Promise<Map<string, File> | null> {
   const input = Object.assign(document.createElement('input'), { type: 'file', webkitdirectory: true });
   return new Promise((resolve) => {
     input.addEventListener('change', () =>
@@ -244,16 +296,18 @@ export interface Chosen {
  * yet beside the file into it. A folder chosen before that lost its grant after a reload is asked for again instead
  * of picked. Without the API, the folder is read through a file input, and nothing is written. Null when cancelled.
  */
-export async function chooseFolder(file: DocFile, images: ReadonlyMap<ImagePath, Blob>, referenced: readonly ImagePath[]): Promise<Chosen | null> {
-  const lacking = referenced.filter((path) => !images.has(path));
+export async function chooseFolder(file: DocFile, images: ReadonlyMap<ImagePath, Blob>, paths: () => Promise<readonly ImagePath[]>): Promise<Chosen | null> {
   if (!window.showDirectoryPicker) {
     const files = await pickFolderFiles();
     if (!files) return null;
-    const found = new Map(lacking.flatMap((path) => (files.has(path) ? [[path, files.get(path)!] as const] : [])));
+    const lacking = (await paths()).filter((path) => !images.has(path));
+    const found = new Map(lacking.flatMap((path) => (imageFile(path) && files.has(path) ? [[path, files.get(path)!] as const] : [])));
     return { file: withSaved(file, found.keys()), images: new Map([...images, ...found]) };
   }
   const folder = file.folder && (await mayWrite(file.folder)) ? file.folder : await pickFolder(file);
   if (!folder) return null;
+  const referenced = await paths();
+  const lacking = referenced.filter((path) => !images.has(path));
   const found = await readImages(folder, lacking);
   // An untitled document is not in the folder yet, so its images are written only when it is saved there.
   const unsaved = file.handle ? unsavedImages(file, images, referenced) : [];
@@ -262,14 +316,15 @@ export async function chooseFolder(file: DocFile, images: ReadonlyMap<ImagePath,
 }
 
 /**
- * The first Markdown file in a drop, read through a file handle when the browser gives one, so that saving writes
+ * The first document in a drop, read through a file handle when the browser gives one, so that saving Markdown writes
  * back to it, with the images dropped beside it as its images. Null when the drop has no such file. Call it during
- * the drop event: its items are gone once that ends.
+ * the drop event: its items are gone once that ends. Images on their own still insert at the
+ * cursor. Only the Open picker treats an image as a scanned document.
  */
-export function droppedFile(data: DataTransfer): Promise<Doc> | null {
+export function droppedFile(data: DataTransfer): Promise<Doc | ToImport> | null {
   const item = [...data.items].find((it) => {
     const file = it.kind === 'file' ? it.getAsFile() : null;
-    return file !== null && isMarkdown(file);
+    return file !== null && canOpen(file);
   });
   if (!item) return null;
   const file = item.getAsFile()!;
@@ -281,7 +336,6 @@ export function droppedFile(data: DataTransfer): Promise<Doc> | null {
   }
   return (async () => {
     const h = await handle?.catch(() => null);
-    const doc = h instanceof FileSystemFileHandle ? await read(h) : await readCopy(file);
-    return { ...doc, file: { ...doc.file, savedImages: new Set(images.keys()) }, images };
+    return h?.kind === 'file' ? readCopy(await (h as FileSystemFileHandle).getFile(), h as FileSystemFileHandle, images) : readCopy(file, null, images);
   })();
 }

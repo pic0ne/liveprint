@@ -39,7 +39,7 @@ interface LaidOut {
 interface Placed {
   run: Run;
   line: Line;
-  edges: number[];
+  edges?: number[];
   /** Index of the run's first character among all rendered characters. */
   first: number;
 }
@@ -73,7 +73,7 @@ function spreadAsides(pages: LaidOut[], paired: Uint8Array, asides: Int32Array):
       const [from, to] = [runs[0]!.first, last.first + [...last.run.text].length];
       let previous = -1;
       for (let char = from; char < to; char++) {
-        if (paired[char] || (asides[char]! >= 0 && previous !== char - 1)) {
+        if (paired[char] || asides[char]! >= 0) {
           previous = char;
           continue;
         }
@@ -84,27 +84,67 @@ function spreadAsides(pages: LaidOut[], paired: Uint8Array, asides: Int32Array):
         }
         let next = char + 1;
         while (next < to && !paired[next] && asides[next]! < 0) next++;
-        if (next < to && asides[next]! >= 0 && !paired[next]) asides[char] = asides[next]!;
+        if (next < to && asides[next]! >= 0 && !paired[next]) asides.fill(asides[next]!, char, next);
+        char = next - 1;
       }
     }
   }
 }
 
-/** The folded letters and digits of `pieces`, in order, and the Markdown offset of each. */
-function units(pieces: TextPiece[]): [number[], number[]] {
-  const codes: number[] = [];
-  const offsets: number[] = [];
-  for (const { from, text } of pieces) {
-    let at = from;
-    for (const char of text) {
-      for (const unit of fold(char)) {
-        codes.push(unit.codePointAt(0)!);
-        offsets.push(at);
-      }
-      at += char.length;
-    }
+/** Folded letters and digits with their original positions. Preallocate for the
+ * text length. Compatibility characters such as ﬃ can take more than one slot. */
+class Units {
+  #codes: Uint32Array;
+  offsets: Uint32Array;
+  #length = 0;
+
+  constructor(capacity: number) {
+    this.#codes = new Uint32Array(capacity);
+    this.offsets = new Uint32Array(capacity);
   }
-  return [codes, offsets];
+
+  get codes(): Uint32Array {
+    return this.#codes.subarray(0, this.#length);
+  }
+
+  #add(code: number, at: number): void {
+    if (this.#length === this.#codes.length) {
+      const capacity = this.#length * 2 + 16;
+      const codes = new Uint32Array(capacity);
+      const offsets = new Uint32Array(capacity);
+      codes.set(this.#codes);
+      offsets.set(this.offsets);
+      this.#codes = codes;
+      this.offsets = offsets;
+    }
+    this.#codes[this.#length] = code;
+    this.offsets[this.#length++] = at;
+  }
+
+  /** Source positions count UTF-16 code units, preview edges count code points. */
+  append(text: string, start: number, source: boolean): number {
+    let at = start;
+    for (let i = 0; i < text.length; i++, at++) {
+      const code = text.codePointAt(i)!;
+      if (code < 128) {
+        if (code >= 48 && code <= 57) this.#add(code, at);
+        else if ((code | 32) >= 97 && (code | 32) <= 122) this.#add(code | 32, at);
+      } else {
+        for (const unit of fold(String.fromCodePoint(code))) this.#add(unit.codePointAt(0)!, at);
+        if (code > 0xffff) {
+          i++;
+          if (source) at++;
+        }
+      }
+    }
+    return at;
+  }
+}
+
+function units(pieces: TextPiece[]): [Uint32Array, Uint32Array] {
+  const buffer = new Units(pieces.reduce((sum, p) => sum + p.text.length, 0));
+  for (const { from, text } of pieces) buffer.append(text, from, true);
+  return [buffer.codes, buffer.offsets];
 }
 
 const gap = (from: number, to: number, at: number) => (at < from ? from - at : at > to ? at - to : 0);
@@ -128,29 +168,43 @@ function nearest<T>(items: T[], distance: (item: T) => number): number {
  */
 export class SourceIndex {
   readonly #pages: LaidOut[];
-  /** Per rendered character, in reading order: its Markdown offset (never decreasing), whether the diff paired it, and its run. */
+  /** Per rendered character in reading order. */
   readonly #offsets: Int32Array;
+  /** Only needed when print order differs from source order, e.g. a wide table in column groups. */
+  readonly #sourceOrder?: Uint32Array;
   readonly #paired: Uint8Array;
   /** Per rendered character, the offset of the aside piece it prints, or -1. */
   readonly #asides: Int32Array;
   /** The first rendered character of each aside offset. */
   readonly #asideAt: Map<number, number>;
   readonly #placed: Placed[];
+  readonly #measure: Edges;
 
-  private constructor(pages: LaidOut[], offsets: Int32Array, paired: Uint8Array, asides: Int32Array, placed: Placed[]) {
+  private constructor(pages: LaidOut[], offsets: Int32Array, paired: Uint8Array, asides: Int32Array, placed: Placed[], measure: Edges) {
+    this.#measure = measure;
     this.#pages = pages;
     this.#offsets = offsets;
+    for (let i = 1; i < offsets.length; i++) {
+      if (offsets[i]! >= offsets[i - 1]!) continue;
+      this.#sourceOrder = Uint32Array.from(offsets, (_, char) => char).sort((a, b) => offsets[a]! - offsets[b]!);
+      break;
+    }
     this.#paired = paired;
     this.#asides = asides;
     this.#asideAt = new Map();
-    asides.forEach((offset, char) => offset >= 0 && !this.#asideAt.has(offset) && this.#asideAt.set(offset, char));
+    for (let char = 0; char < asides.length; char++) {
+      const offset = asides[char]!;
+      if (offset >= 0 && !this.#asideAt.has(offset)) this.#asideAt.set(offset, char);
+    }
     this.#placed = placed;
   }
 
   static build(pages: PageRuns[], pieces: TextPiece[], edges: Edges = evenEdges): SourceIndex {
-    const byChar: Placed[] = [];
-    const rendered: number[] = [];
-    const renderedChar: number[] = [];
+    const placedRuns: Placed[] = [];
+    let capacity = 0;
+    for (const page of pages) for (const run of page.runs) capacity += run.text.length;
+    const buffer = new Units(capacity);
+    let count = 0;
     const laidOut = pages.map(({ width, height, runs }, page) => {
       const lines: Line[] = [];
       for (const run of runs) {
@@ -167,38 +221,37 @@ export class SourceIndex {
           line = { page, top: run.y, bottom: run.y + run.h, left: run.x, right: run.x + run.w, body: run, runs: [] };
           lines.push(line);
         }
-        const placed: Placed = { run, line, edges: edges(run), first: byChar.length };
+        const placed: Placed = { run, line, first: count };
         line.runs.push(placed);
-        for (const char of run.text) {
-          for (const unit of fold(char)) {
-            rendered.push(unit.codePointAt(0)!);
-            renderedChar.push(byChar.length);
-          }
-          byChar.push(placed);
-        }
+        placedRuns.push(placed);
+        count = buffer.append(run.text, count, false);
       }
       return { width, height, lines };
     });
 
+    const { codes: rendered, offsets: renderedChar } = buffer;
     const [source, sourceOffset] = units(pieces.filter((p) => !p.aside));
-    const offsets = new Int32Array(byChar.length).fill(-1);
-    const paired = new Uint8Array(byChar.length);
-    const pairs = matchRuns(rendered, source);
-    for (let i = 0; i < pairs.length; i += 2) {
-      const char = renderedChar[pairs[i]!]!;
-      if (paired[char]) continue;
-      paired[char] = 1;
-      offsets[char] = sourceOffset[pairs[i + 1]!]!;
+    const offsets = new Int32Array(count).fill(-1);
+    const paired = new Uint8Array(count);
+    for (const { a, b, length } of matchRuns(rendered, source)) {
+      for (let i = 0; i < length; i++) {
+        const char = renderedChar[a + i]!;
+        if (paired[char]) continue;
+        paired[char] = 1;
+        offsets[char] = sourceOffset[b + i]!;
+      }
     }
 
-    const asides = new Int32Array(byChar.length).fill(-1);
     const [aside, asideOffset] = units(pieces.filter((p) => p.aside));
+    const asides = new Int32Array(aside.length ? count : 0).fill(-1);
     if (aside.length > 0) {
-      const left = rendered.flatMap((_, unit) => (paired[renderedChar[unit]!] ? [] : [unit]));
-      const leftPairs = matchRuns(left.map((unit) => rendered[unit]!), aside);
-      for (let i = 0; i < leftPairs.length; i += 2) {
-        const char = renderedChar[left[leftPairs[i]!]!]!;
-        if (asides[char]! < 0) asides[char] = asideOffset[leftPairs[i + 1]!]!;
+      const left: number[] = [];
+      for (let unit = 0; unit < rendered.length; unit++) if (!paired[renderedChar[unit]!]) left.push(unit);
+      for (const { a, b, length } of matchRuns(left.map((unit) => rendered[unit]!), aside)) {
+        for (let i = 0; i < length; i++) {
+          const char = renderedChar[left[a + i]!]!;
+          if (asides[char]! < 0) asides[char] = asideOffset[b + i]!;
+        }
       }
       spreadAsides(laidOut, paired, asides);
     }
@@ -211,7 +264,7 @@ export class SourceIndex {
       for (let j = 0; j < count; j++) offsets[previous + 1 + j] = start + Math.floor((j * room) / count);
       previous = char;
     }
-    return new SourceIndex(laidOut, offsets, paired, asides, byChar);
+    return new SourceIndex(laidOut, offsets, paired, asides, placedRuns, edges);
   }
 
   /** Markdown offset under a point on a page (fractions). Nearest run on the nearest line if the point is between runs. */
@@ -222,8 +275,11 @@ export class SourceIndex {
     const below = Math.min(...laidOut.lines.map((l) => gap(l.top, l.bottom, y)));
     const runs = laidOut.lines.filter((l) => gap(l.top, l.bottom, y) === below).flatMap((l) => l.runs);
     const placed = runs[nearest(runs, ({ run }) => gap(run.x, run.x + run.w, x))]!;
-    const boundary = nearest(placed.edges, (edge) => Math.abs(edge - x));
-    const count = placed.edges.length - 1;
+    // Choosing the line and run only needs their boxes. Defer font measurement until
+    // we actually need a character boundary in this run, even on a book-length copy.
+    const edges = placed.edges ??= this.#measure(placed.run);
+    const boundary = nearest(edges, (edge) => Math.abs(edge - x));
+    const count = edges.length - 1;
     return boundary < count ? this.#offsetOf(placed.first + boundary) : this.#offsetOf(placed.first + count - 1) + 1;
   }
 
@@ -236,35 +292,48 @@ export class SourceIndex {
   spotOf(offset: number): Spot | null {
     const offsets = this.#offsets;
     if (offsets.length === 0) return null;
+    const at = (index: number) => this.#sourceOrder?.[index] ?? index;
     let lo = 0;
     let hi = offsets.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (offsets[mid]! < offset) lo = mid + 1;
+      if (offsets[at(mid)]! < offset) lo = mid + 1;
       else hi = mid;
     }
     // Of the characters at exactly this offset, a paired one is where it prints: a hyphen the line break added takes the offset of the letter after it.
-    for (let char = lo; char < offsets.length && offsets[char] === offset; char++) {
+    for (let i = lo; i < offsets.length && offsets[at(i)] === offset; i++) {
+      const char = at(i);
       if (this.#paired[char]) return this.#spot(char, false);
     }
     // Characters an aside prints are not where the text is: the cursor marks them only for Markdown that only an
     // aside prints, such as a footnote's text.
     const asides = this.#asides;
     let before = lo - 1;
-    while (before >= 0 && asides[before]! >= 0) before--;
+    while (before >= 0 && asides[at(before)]! >= 0) before--;
     let after = lo;
-    while (after < offsets.length && asides[after]! >= 0) after++;
-    if (before >= 0 && offset === offsets[before]! + 1 && (after === offsets.length || offsets[after]! > offset)) return this.#spot(before, true);
+    while (after < offsets.length && asides[at(after)]! >= 0) after++;
+    if (before >= 0 && offset === offsets[at(before)]! + 1 && (after === offsets.length || offsets[at(after)]! > offset)) {
+      return this.#spot(at(before), true);
+    }
     const aside = this.#asideAt.get(offset);
     if (aside !== undefined) return this.#spot(aside, false);
     const afterAside = this.#asideAt.get(offset - 1);
     if (afterAside !== undefined) return this.#spot(afterAside, true);
-    if (after < offsets.length) return this.#spot(after, false);
-    return this.#spot(before >= 0 ? before : offsets.length - 1, true);
+    if (after < offsets.length) return this.#spot(at(after), false);
+    return this.#spot(at(before >= 0 ? before : offsets.length - 1), true);
   }
 
   #spot(char: number, after: boolean): Spot {
-    const { line, edges, first } = this.#placed[char]!;
+    let lo = 0;
+    let hi = this.#placed.length;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.#placed[mid]!.first <= char) lo = mid;
+      else hi = mid;
+    }
+    const placed = this.#placed[lo]!;
+    const { line, first } = placed;
+    const edges = placed.edges ??= this.#measure(placed.run);
     const { width, height } = this.#pages[line.page]!;
     return {
       kind: 'text',

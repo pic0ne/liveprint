@@ -1,22 +1,26 @@
-import { convert } from './convert/toTypst';
 import { type CustomTheme, keepCustomTheme, logoBlob, type Prelude, readCustomTheme } from './customTheme';
-import { type Doc, documentTitle, imageNotice, isEdited, noticeText, pdfName, untitled } from './doc';
+import { type Doc, documentTitle, editorText, imageNotice, isEdited, noticeText, pdfName, sourceText, untitled } from './doc';
 import { addImages, WorkerImages } from './docImages';
+import { Drafts, storageMessage } from './drafts';
 import { createEditor, jumpTo, replaceText } from './editor';
-import { chooseFolder, diskText, download, droppedFile, imagesAllowed, openFile, pickFile, saveFile, watchFile } from './files';
+import { exportMenu } from './exportMenu';
+import { chooseFolder, diskText, download, droppedFile, imagesAllowed, importOriginal, openFile, pickFile, saveFile, type ToImport, watchFile } from './files';
 import { IMAGE_TYPE_NAMES, IMAGE_TYPES, type ImagePath } from './images';
+import { OPEN_TYPES } from './interop/detect';
 import { afterNextPaint, LatencyMeter } from './metrics';
 import { registerServiceWorker } from './offline';
+import { FormattedPaste } from './paste';
 import { Pages } from './preview/pages';
+import { editorFonts } from './preview/textLayer';
 import { ProofMargin } from './proofMargin';
-import { type FromWorker, firstRev, nextRev, type Rev, type Start, type ToWorker } from './protocol';
-import type { Recent } from './recent';
+import { type Bytes, type FromWorker, firstRev, nextRev, type RetryFonts, type Rev, type Start, type ToWorker } from './protocol';
+import { copyName, previewLine, type Recent } from './recent';
 import { RecentMenu } from './recentMenu';
-import { claimDoc, type DocId, keepDoc, keepImages, letGo, recentDocs, takeDoc } from './restore';
+import { claimDoc, type DocId, forgetDoc, letGo, newRecord, recentDocs, takeDoc } from './restore';
+import { type CaptureRequest, Review } from './review';
 import sample from './sample.md?raw';
-import { defaultSettings, type PageSettings, parseSettings, sameSettings } from './settings';
+import { defaultSettings, type PageSettings, parseSettings, sameSettings, THEME_OPTIONS } from './settings';
 import { SettingsMenu } from './settingsMenu';
-import { themeOf } from './typst/themes';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -24,10 +28,24 @@ const SPLIT_KEY = 'liveprint.split';
 const split = $('split');
 const divider = $('divider');
 
-const ratio = () => Number(split.style.getPropertyValue('--ratio')) || 0.5;
+let preferredRatio = 0.5;
+const limit = () => split.hasAttribute('data-original') && innerWidth > 720 ? Math.min(0.8, 1 - (56 + 320) / innerWidth) : 0.8;
+const ratio = () => Math.min(preferredRatio, limit());
+
+// Keep review controls reachable with a wide editor. Restore the preferred split on return to preview.
+function fitPanes(): void {
+  const width = ratio();
+  split.style.setProperty('--ratio', String(width));
+  divider.setAttribute('aria-valuemax', String(Math.round(limit() * 100)));
+  divider.setAttribute('aria-valuenow', String(Math.round(width * 100)));
+}
+
+new MutationObserver(fitPanes).observe(split, { attributes: true, attributeFilter: ['data-original'] });
+window.addEventListener('resize', fitPanes);
 
 function setRatio(value: number): void {
-  split.style.setProperty('--ratio', String(Math.min(0.8, Math.max(0.2, value))));
+  preferredRatio = Math.min(limit(), Math.max(0.2, value));
+  fitPanes();
 }
 
 function saveRatio(): void {
@@ -74,6 +92,11 @@ window.addEventListener('keydown', (e) => {
 });
 
 const meter = new LatencyMeter();
+const drafts = new Drafts(drawOverlay);
+let unavailable = '';
+let activity = '';
+let fontNotice = '';
+let canRetryFonts = false;
 // Raster time and redrawn pages add up over every `pages` message of one rev.
 const last = { bootMs: NaN, rev: null as Rev | null, convertMs: NaN, compileMs: NaN, rasterMs: NaN, redrawn: 0, pages: 0, math: '', failure: '', themeFailure: '', fileFailure: '' };
 const ms = (n: number) => (Number.isNaN(n) ? '–' : n.toFixed(1));
@@ -92,8 +115,14 @@ function drawOverlay(): void {
       ]
     : [];
   const lines = stats.map((text) => Object.assign(document.createElement('div'), { textContent: text }));
+  if (activity) lines.push(Object.assign(document.createElement('div'), { textContent: activity, className: 'notice' }));
+  if (fontNotice) {
+    const line = Object.assign(document.createElement('div'), { textContent: fontNotice, className: 'notice' });
+    if (canRetryFonts) line.append(' ', Object.assign(document.createElement('button'), { textContent: 'Retry fonts', onclick: retryFonts }));
+    lines.push(line);
+  }
   if (last.math) lines.push(Object.assign(document.createElement('div'), { textContent: last.math, className: 'notice' }));
-  for (const failure of [last.failure, last.themeFailure, last.fileFailure].filter(Boolean)) {
+  for (const failure of [last.failure, last.themeFailure, last.fileFailure, unavailable, ...drafts.warnings].filter(Boolean)) {
     lines.push(Object.assign(document.createElement('div'), { textContent: failure, className: 'failure' }));
   }
   overlay.replaceChildren(...lines);
@@ -101,20 +130,34 @@ function drawOverlay(): void {
 }
 drawOverlay();
 
-const worker = new Worker(new URL('./worker/compiler.worker.ts', import.meta.url), { type: 'module' });
+const loading = $('loading');
+const mb = (bytes: number) => (bytes / 1e6).toFixed(1);
+let original: Doc['original'];
+let compilerError: Error | null = null;
+let pdfId = 0;
+let pdfRequest: { id: number; resolve: (bytes: Bytes) => void; reject: (error: Error) => void } | null = null;
+const worker = new Worker(new URL('./worker/compiler.worker.ts', import.meta.url), { type: 'module', name: 'liveprint-compiler' });
 worker.postMessage({ kind: 'start', publicUrl: new URL(import.meta.env.BASE_URL, document.baseURI).href } satisfies Start);
+function retryFonts(): void {
+  worker.postMessage({ kind: 'retryFonts' } satisfies RetryFonts);
+}
+window.addEventListener('online', retryFonts);
+window.addEventListener('focus', () => { if (canRetryFonts && navigator.onLine) retryFonts(); });
 const send = (message: ToWorker) => worker.postMessage(message);
 const workerImages = new WorkerImages((message, transfer) => worker.postMessage(message, transfer));
 // Before the await below, so that nothing the worker sends while the last document is read goes unheard.
 worker.onmessage = fromWorker;
 worker.onerror = (e) => {
-  last.failure = `Compiler failed to start: ${e.message}`;
+  last.failure = `Compiler failed: ${e.message}. Save your Markdown and reload to try again.`;
+  compilerError = new Error(last.failure);
+  pdfRequest?.reject(compilerError);
+  loading.remove();
   drawOverlay();
 };
 
 // Read while the compiler boots, so that restoring the last document does not hold up the first compile.
 const restoring = claimDoc().catch((error) => {
-  last.fileFailure = `Could not restore the last document: ${message(error)}`;
+  unavailable = `Local copies are unavailable. Save your work before leaving. ${storageMessage(error)}`;
   drawOverlay();
   return null;
 });
@@ -125,9 +168,11 @@ try {
   stored = localStorage.getItem(SETTINGS_KEY);
 } catch {}
 /** The reader's choice, which the browser keeps, except a theme whose fonts failed: then the theme on screen. */
-let settings = parseSettings(stored, defaultSettings(navigator.language));
+let preferred = parseSettings(stored, defaultSettings(navigator.language));
+let settings = preferred;
 function keepSettings(next: PageSettings): void {
   settings = next;
+  preferred = next;
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
   } catch {}
@@ -135,6 +180,7 @@ function keepSettings(next: PageSettings): void {
 function useSettings(next: PageSettings): void {
   keepSettings(next);
   send({ kind: 'settings', settings: next });
+  if (original) keep();
 }
 
 /** The custom theme the browser keeps. Its prelude is the newest the worker took. */
@@ -263,13 +309,12 @@ const pages = new Pages(
 );
 
 let rev: Rev = firstRev;
-let pdfRequest: Rev | null = null;
 // Start of the keystroke now being handled: keydown, or beforeinput for edits without one (paste, IME).
 let inputStart: number | null = null;
 
 // Ids for linking requests. Only the newest click is acted on, and a cursor spot never replaces a newer one.
 let linkId = 0;
-let clicked = 0;
+let clicked: { id: number; revision: Rev; phrase?: string } | undefined;
 let spotShown = 0;
 let locateFrame = 0;
 /** The newest document whose index the cursor spot was asked of. A new finished one re-asks, since its text moved. */
@@ -286,6 +331,14 @@ function locateCursor(): void {
 const claimed = await restoring;
 /** A first visit shows the sample. A tab opened while every kept document is open in another starts empty. */
 const start: Doc = claimed?.doc ?? untitled(claimed && !claimed.first ? '' : sample);
+original = start.original;
+function showLayout(doc: Doc): void {
+  const layout = doc.layout ?? preferred;
+  settings = layout.theme === 'custom' && !custom ? { ...layout, theme: 'book' } : layout;
+  send({ kind: 'settings', settings });
+  menu.select(settings);
+}
+if (start.layout) showLayout(start);
 performance.mark('liveprint:restored');
 /** The record this tab keeps its document in, which opening a recent document changes. Null when none could be read. */
 let docId: DocId | null = claimed?.id ?? null;
@@ -293,23 +346,37 @@ let file = start.file;
 let images = start.images;
 /** The local images the newest compile's Markdown references, which the bar's notice counts. */
 let referenced: readonly ImagePath[] = [];
+let referencedRev: Rev | null = null;
 /** Referenced images already looked for in the document's folder. */
 let looked = new Set<ImagePath>();
 
+const review = new Review(() => editor.state.doc, (offset) => jumpTo(editor, offset), keep, (request) => void capture(request));
+const paste = new FormattedPaste();
 const { view: editor, load } = createEditor(
   $('editor'),
   start.text,
-  (markdown) => {
+  (markdown, changes, positions) => {
+    paste.edit(changes);
+    review.positions = positions;
     changed(markdown);
     meter.input(rev, inputStart ?? performance.now());
     inputStart = null;
   },
   () => {
+    review.cursor(editor.state.selection.main.head);
     locateCursor();
     proof?.schedule();
   },
-  (files) => insertImages(files, null),
+  (data, literal) => {
+    if (busy) return false;
+    if (!literal && paste.handle(editor, data, () => images, fileAction, setImages)) return true;
+    if (!data.files.length) return false;
+    insertImages([...data.files], null);
+    return true;
+  },
+  start.positions,
 );
+review.load(start);
 proof = new ProofMargin(editor, divider, $('pages'), () => pages.markedLine);
 // Capture phase on the editor root runs before CodeMirror's own handlers apply the edit.
 editor.dom.addEventListener(
@@ -366,30 +433,29 @@ async function lookInFolder(): Promise<void> {
   await setImages(new Map([...images, ...found]));
 }
 
-// A write started as the page unloads can be aborted with it, so the copy is kept current all along instead: one
-// write at a time, and each record's newest document written as soon as the last write ends. Keyed by record, so
-// what was typed just before the tab moves to another record still lands in the one it left.
-const toKeep = new Map<DocId, Omit<Doc, 'images'>>();
-let keeping: Promise<void> | null = null;
-function keep(): void {
-  if (!docId) return;
-  toKeep.set(docId, { text: editor.state.doc.toString(), file });
-  keeping ??= writeKept();
-}
-async function writeKept(): Promise<void> {
-  while (toKeep.size > 0) {
-    const [id, doc] = toKeep.entries().next().value!;
-    toKeep.delete(id);
-    await keepDoc(id, doc).catch((error) => {
-      last.fileFailure = `Could not keep a copy of ${doc.file.name} in this browser: ${message(error)}`;
-      drawOverlay();
-    });
+// Keep copies current all along. An IndexedDB write started as the page unloads can be aborted with it.
+let removing = false;
+if (claimed?.resumed && docId) {
+  if (claimed.detached) {
+    last.fileFailure = 'Recovered unsaved text as a new draft. The file and its pictures had not finished saving. Check missing pictures before sharing.';
+    drawOverlay();
   }
-  keeping = null;
+  const { images: _, original: received, ...draft } = start;
+  drafts.resumed(docId, { ...draft, originalName: received?.input.name });
+}
+function keep(): void {
+  if (!docId || removing) return;
+  drafts.keep(docId, {
+    text: editor.state.doc.toString(), file, layout: original ? settings : undefined,
+    originalName: original?.input.name,
+    positions: review.positions, checked: review.checked, reviewing: original ? review.reviewing : undefined,
+  });
 }
 window.addEventListener('beforeunload', (e) => {
-  if (isEdited(editor.state.doc.toString(), file)) e.preventDefault();
+  drafts.checkpoint();
+  if (isEdited(editor.state.doc.toString(), file) || (docId && drafts.failed(docId))) e.preventDefault();
 });
+window.addEventListener('pagehide', () => drafts.checkpoint());
 
 /** While an opened document's images go to the worker, its edits wait, so the worker never compiles it without them. */
 let opening = false;
@@ -411,19 +477,17 @@ async function showImages(next: ReadonlyMap<ImagePath, Blob>): Promise<void> {
   await workerImages.show(next);
 }
 
-/** Image writes, one at a time, so an older set never lands after a newer one, and a record is let go after its last. */
-let imagesKept = Promise.resolve();
+/** Keep the bytes alongside the draft before inserting the Markdown that names them. */
 async function setImages(next: ReadonlyMap<ImagePath, Blob>): Promise<void> {
-  if (docId) {
-    const [id, name] = [docId, file.name];
-    imagesKept = imagesKept
-      .then(() => keepImages(id, next))
-      .catch((error) => {
-        last.fileFailure = `Could not keep the images of ${name} in this browser: ${message(error)}`;
-        drawOverlay();
-      });
-  }
-  await showImages(next);
+  const kept = docId && !removing ? drafts.images(docId, file.name, next, images) : undefined;
+  await Promise.all([showImages(next), kept]);
+}
+
+function capture(request: CaptureRequest): Promise<void> {
+  return fileAction('capture this region', async () => {
+    const { captureRegion } = await import('./interop/pdf/capture');
+    await captureRegion(request, editor, images, setImages);
+  });
 }
 
 /**
@@ -431,7 +495,12 @@ async function setImages(next: ReadonlyMap<ImagePath, Blob>): Promise<void> {
  * document it replaced. The worker gets the editor's text once it has the images. A document `kept` is the one just
  * read from this tab's record, so nothing is written back, and its time of last edit stays.
  */
-async function openDoc(doc: Doc, kept = false): Promise<void> {
+async function openDoc(doc: Doc, kept = false, compare = false): Promise<void> {
+  paste.hide();
+  send({ kind: 'opening' });
+  if (doc.original || original) showLayout(doc);
+  original = doc.original;
+  review.load(doc, compare);
   file = doc.file;
   showDiskChange(false);
   watchDisk();
@@ -440,16 +509,20 @@ async function openDoc(doc: Doc, kept = false): Promise<void> {
   opening = true;
   // Pages of the document it replaces, still on their way, are then a rev behind.
   rev = nextRev(rev);
-  const shown = kept ? showImages(doc.images) : setImages(doc.images);
-  load(doc.text);
+  const shown = showImages(doc.images);
+  load(doc.text, doc.positions);
   $('pages').scrollTop = 0;
   showFile(doc.text);
+  const written = !kept && docId ? drafts.replace(docId, { text: doc.text, file }, doc.images) : undefined;
   try {
     await shown;
   } finally {
     opening = false;
-    (kept ? compile : changed)(editor.state.doc.toString());
+    // Disk storage can be waiting on another tab. Only the image transfer
+    // to the compiler belongs in the path to the first painted page.
+    compile(editor.state.doc.toString());
   }
+  await written;
 }
 
 /** Inserts `![](path)` for each image file at `at`, or over the selection. Other files are named in the failure line. */
@@ -471,26 +544,92 @@ function insertImages(files: File[], at: number | null): void {
 }
 
 /**
- * The images the text references now. The newest compile's list can be a keystroke or a paste behind, and saving by
- * it would leave a just-pasted image off the disk while the text that names it is saved.
+ * Pin to the text at the time of the save. Use the compiler's list only when it is
+ * current. A keystroke or paste ahead of it needs a fresh read in the converter
+ * worker. Defer that work until after any picker that needs the user's click.
  */
-const imagesIn = (text: string) => convert(text).images;
+function imageReferences(text: string): () => Promise<readonly ImagePath[]> {
+  const known = referencedRev === rev ? referenced : !text.includes('!') ? [] : null;
+  let pending: Promise<readonly ImagePath[]> | undefined;
+  return () => pending ??= known ? Promise.resolve(known) :
+    import('./interop/jobs').then(({ documentTask }) => documentTask({ kind: 'paths', text }));
+}
 
 const mayDiscard = () => !isEdited(editor.state.doc.toString(), file) || confirm(`Discard unsaved changes to ${file.name}?`);
 
 let busy = false;
+const actions = document.querySelector<HTMLElement>('.actions')!;
+const commands = document.querySelectorAll<HTMLButtonElement>('#recent > button, #export > button, #save, #choose-folder, #reload, #compare-pages, #review-info');
+function fileBusy(value: boolean): void {
+  busy = value;
+  actions.setAttribute('aria-busy', String(value));
+  // Keep the focused button available for focus restoration when a file picker or dialog closes.
+  for (const command of commands) {
+    if (value) command.setAttribute('aria-disabled', 'true');
+    else command.removeAttribute('aria-disabled');
+  }
+}
+
 /** One open or save at a time. A failure shows under the preview until the next attempt. */
 async function fileAction(verb: string, action: () => Promise<void>): Promise<void> {
   if (busy) return;
-  busy = true;
+  fileBusy(true);
   last.fileFailure = '';
+  const progress = setTimeout(() => {
+    if (document.querySelector('dialog[open]') || verb.startsWith('paste ')) return;
+    activity = verb.startsWith('download ') ? 'Preparing PDF…'
+      : verb.startsWith('save ') ? 'Saving…'
+      : verb.startsWith('insert ') ? 'Adding images…'
+      : verb.startsWith('open ') ? 'Opening document…' : 'Working…';
+    drawOverlay();
+  }, 400);
   try {
     await action();
   } catch (error) {
-    last.fileFailure = `Could not ${verb}: ${message(error)}`;
+    if (error !== exportCancelled) last.fileFailure = `Could not ${verb}: ${message(error)}`;
   } finally {
-    busy = false;
+    clearTimeout(progress);
+    activity = '';
+    fileBusy(false);
     drawOverlay();
+  }
+}
+
+async function mayLeave(id: DocId, images: boolean): Promise<boolean> {
+  await drafts.flush(images);
+  if (!drafts.failed(id)) return true;
+  if (!confirm(`The browser could not keep the latest changes to ${file.name}. Leave anyway and lose those changes?`)) return false;
+  return true;
+}
+
+/** Keep an imported copy in its own recent record. Only leave once its original and images are safely written. */
+async function openPicked(picked: Doc | ToImport, repeat = false): Promise<void> {
+  const incoming = 'input' in picked;
+  const doc = incoming ? await (await import('./interop/import')).importFile(picked, !!docId) : picked;
+  if (!doc) return;
+  if (!docId || (!incoming && !original)) {
+    if (mayDiscard()) await openDoc(doc, false, incoming);
+    return;
+  }
+  const left = docId;
+  if (repeat) {
+    // Keep even an old, previously unedited copy at the top of Recent. Never discard changes if
+    // there is not enough local storage for this operation.
+    keep();
+    await drafts.flush();
+    if (drafts.failed(left)) throw new Error('The browser could not keep the current draft. Save your changes first.');
+    const names = (await recentDocs(left)).map((item) => item.name);
+    doc.file.name = copyName(doc.file.name, [file.name, ...names]);
+  } else if (!await mayLeave(left, true)) return;
+  if (doc.original) doc.layout ??= preferred;
+  docId = await newRecord(doc).catch((error) => { throw new Error(storageMessage(error)); });
+  try {
+    await openDoc(doc, true, incoming);
+    editor.focus();
+  } finally {
+    drafts.clear(left);
+    await drafts.flush();
+    letGo(left);
   }
 }
 
@@ -498,8 +637,12 @@ async function fileAction(verb: string, action: () => Promise<void>): Promise<vo
 const open = () =>
   fileAction('open the file', async () => {
     const doc = await openFile();
-    if (doc && mayDiscard()) await openDoc(doc);
+    if (doc) await openPicked(doc);
   });
+
+$('review-info').addEventListener('click', () => void fileAction('open the original', async () => {
+  if (original && await review.info(!!docId) && docId) await openPicked(await importOriginal(original.input), true);
+}));
 
 /**
  * Moves this tab onto another kept document. The one it leaves stays in its own record, unsaved text included, so
@@ -508,24 +651,62 @@ const open = () =>
 const openRecent = ({ id, name }: Recent) =>
   fileAction(`open ${name}`, async () => {
     const left = docId;
-    if (!left) return;
+    if (!left || !await mayLeave(left, !!original)) return;
     const doc = await takeDoc(id);
     if (!doc) throw new Error('it is open in another tab');
     docId = id;
     try {
       await openDoc(doc, true);
     } finally {
-      await Promise.all([keeping, imagesKept]);
+      drafts.clear(left);
+      await drafts.flush();
       letGo(left);
     }
   }).then(checkDisk);
-new RecentMenu($('recent'), () => (docId ? recentDocs(docId) : Promise.resolve([])), (recent) => void openRecent(recent));
+const manageCopies = () => fileAction('remove the local copy', async () => {
+  if (!docId) return;
+  const { chooseRemoval } = await import('./manageCopies');
+  const text = editor.state.doc.toString();
+  const copy = await chooseRemoval({
+    id: docId, name: file.name, preview: previewLine(text), keptAt: 0, elsewhere: false,
+    originalName: original?.input.name, edited: isEdited(text, file),
+    checked: review.checked?.reduce((total, value) => total + Number(!!value), 0),
+  });
+  if (!copy) return;
+  removing = copy.id === docId;
+  try {
+    if (removing) {
+      split.inert = true;
+      await drafts.flush();
+    }
+    await forgetDoc(docId, copy);
+    drafts.clear(copy.id);
+    if (removing) await openDoc(untitled(''), true);
+  } finally {
+    split.inert = removing = false;
+  }
+  if (copy.id === docId) editor.focus();
+});
+new RecentMenu($('recent'), () => (docId ? recentDocs(docId) : Promise.resolve([])), (recent) => void openRecent(recent),
+  () => void fileAction('prepare offline tools', async () => (await import('./offlineTools')).offlineTools()),
+  docId ? () => void manageCopies() : undefined);
 
 const save = (as: boolean) =>
   fileAction(`save ${file.name}`, async () => {
     const text = editor.state.doc.toString();
+    const source = sourceText(text, file);
+    const paths = images.size ? imageReferences(text) : async () => [];
+    if (original && !file.handle && !window.showSaveFilePicker && (await paths()).some((path) => images.has(path))) {
+      const { savePackage } = await import('./interop/export');
+      if (await savePackage({ text: source, images, settings, name: file.name }, undefined, true)) {
+        file = { ...file, saved: source };
+        showFile();
+        keep();
+      }
+      return;
+    }
     const overwrite = () => confirm(`${file.name} has changed on disk since it was opened. Overwrite it with the text here?`);
-    const saved = await saveFile(text, file, images, imagesIn(text), as, overwrite);
+    const saved = await saveFile(source, file, images, paths, as, overwrite);
     if (!saved) return void checkDisk();
     file = saved;
     showDiskChange(false);
@@ -555,7 +736,7 @@ async function checkDisk(): Promise<void> {
 function reloadFrom(text: string): void {
   file = { ...file, saved: text };
   showDiskChange(false);
-  replaceText(editor, text);
+  replaceText(editor, editorText(text));
   showFile();
   keep();
 }
@@ -577,11 +758,14 @@ function watchDisk(): void {
 }
 watchDisk();
 window.addEventListener('focus', () => void checkDisk());
-document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void checkDisk());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') void checkDisk();
+  else drafts.checkpoint();
+});
 
 const chooseImageFolder = () =>
   fileAction('read the folder', async () => {
-    const chosen = await chooseFolder(file, images, imagesIn(editor.state.doc.toString()));
+    const chosen = await chooseFolder(file, images, imageReferences(editor.state.doc.toString()));
     if (!chosen) return;
     file = chosen.file;
     keep();
@@ -589,6 +773,7 @@ const chooseImageFolder = () =>
   });
 
 window.addEventListener('keydown', (e) => {
+  if (document.querySelector('dialog[open]')) return;
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
   const key = e.key.toLowerCase();
   if (key === 'o' && !e.shiftKey) {
@@ -605,16 +790,16 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('dragover', (e) => {
   if (!e.dataTransfer?.types.includes('Files')) return;
   e.preventDefault();
-  e.dataTransfer.dropEffect = 'copy';
+  e.dataTransfer.dropEffect = busy ? 'none' : 'copy';
 });
 window.addEventListener('drop', (e) => {
   if (!e.dataTransfer?.types.includes('Files')) return;
   e.preventDefault();
+  if (busy) return;
   const dropped = droppedFile(e.dataTransfer);
   if (dropped) {
     void fileAction('open the dropped file', async () => {
-      const doc = await dropped;
-      if (mayDiscard()) await openDoc(doc);
+      await openPicked(await dropped);
     });
     return;
   }
@@ -623,7 +808,7 @@ window.addEventListener('drop', (e) => {
 });
 
 const mac = /Mac|iPhone|iPad/.test(navigator.platform);
-$('open').title = `Open (${mac ? '⌘O' : 'Ctrl+O'})`;
+$('open').title = `Open ${OPEN_TYPES} (${mac ? '⌘O' : 'Ctrl+O'})`;
 $('save').title = `Save (${mac ? '⌘S' : 'Ctrl+S'}). Shift-click or press ${mac ? '⇧⌘S' : 'Shift+Ctrl+S'} to save as`;
 $('open').addEventListener('click', () => void open());
 $('choose-folder').addEventListener('click', () => void chooseImageFolder());
@@ -633,15 +818,89 @@ $('save').addEventListener('click', (e) => void save(e.shiftKey));
 // A click links to the editor. A drag or double click that selected text does not, so the selection stays.
 $('pages').addEventListener('click', (e) => {
   const point = pages.selecting ? null : pages.pointAt(e);
-  if (!point) return;
-  clicked = ++linkId;
-  send({ kind: 'source', id: clicked, ...point });
+  if (point) jumpFromPage(point);
 });
 
-$('download-pdf').addEventListener('click', () => {
-  pdfRequest = rev;
-  send({ kind: 'pdf', rev });
-});
+function jumpFromPage({ page, fx, fy, phrase }: { page: number; fx: number; fy: number; phrase?: string }): void {
+  clicked = { id: ++linkId, revision: rev, phrase };
+  send({ kind: 'source', id: clicked.id, page, fx, fy });
+}
+
+const exportCancelled = new Error('Cancelled');
+async function requestPdf(attachment?: Bytes, signal?: AbortSignal): Promise<Bytes> {
+  if (compilerError) throw compilerError;
+  signal?.throwIfAborted();
+  const allowMissingFonts = last.rev === rev && !!fontNotice;
+  if (allowMissingFonts && !confirm(fontNotice + ' Download the PDF anyway? Some characters may be missing.')) throw exportCancelled;
+  const id = ++pdfId;
+  const cancel = () => pdfRequest?.reject(signal!.reason);
+  const timeout = setTimeout(() => pdfRequest?.reject(new Error('The PDF took too long to prepare. Try again once the preview is ready.')), 120_000);
+  signal?.addEventListener('abort', cancel);
+  try {
+    return await new Promise<Bytes>((resolve, reject) => {
+      pdfRequest = { id, resolve, reject };
+      worker.postMessage({ kind: 'pdf', id, rev, settings, attachment, allowMissingFonts } satisfies ToWorker, attachment ? [attachment.buffer] : []);
+    });
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', cancel);
+    pdfRequest = null;
+  }
+}
+
+$('download-pdf').addEventListener('click', () => void fileAction('download the PDF', async () => {
+  const name = pdfName(file.name);
+  const bytes = await requestPdf();
+  download(name, new Blob([bytes], { type: 'application/pdf' }));
+}));
+
+$('compare-pages').addEventListener('click', () => void fileAction('compare the printed pages', async () => {
+  if (original?.format !== 'PDF') return;
+  const { compare } = await import('./interop/pdf/compare');
+  const revision = rev;
+  const point = await compare(original.input, (signal) => {
+    if (last.rev === rev && fontNotice) throw new Error(fontNotice);
+    return requestPdf(undefined, signal);
+  });
+  if (point && revision === rev) {
+    if (review.reviewing) $('show-preview').click();
+    jumpFromPage(point);
+  }
+}));
+
+let tablesRev: Rev | undefined, hasTables = false;
+function offersTables() {
+  // If the user opens the menu ahead of the preview, look for a possible GFM delimiter row.
+  return rev === tablesRev ? hasTables : /^[ \t>]*(?:\|[ \t]*:?-+:?|:?-+:?[ \t]*\|)/m.test(editor.state.doc.toString());
+}
+
+exportMenu($('export'), offersTables, (kind) => void fileAction(kind === 'clipboard' ? 'copy formatted text' : 'export the document', async () => {
+  const snapshot = { text: sourceText(editor.state.doc.toString(), file), images, settings, name: file.name };
+  if (kind === 'xlsx') {
+    const { from, to } = editor.state.selection.main;
+    const { saveTables } = await import('./interop/sheet/save');
+    return saveTables(snapshot, from, to);
+  }
+  if (kind === 'clipboard') {
+    const { state } = editor;
+    const ranges = state.selection.ranges.filter((range) => !range.empty);
+    if (ranges.length) snapshot.text = ranges.map(({ from, to }) => state.sliceDoc(from, to)).join('\n\n');
+    const { copyFormatted } = await import('./interop/clipboard');
+    if (await copyFormatted(snapshot, ranges.length > 0)) {
+      editor.focus();
+      paste.copied();
+    }
+    return;
+  }
+  const revision = rev;
+  const { exportCopy } = await import('./interop/export');
+  await exportCopy(kind, snapshot, (zip, signal) => {
+    if (rev !== revision || images !== snapshot.images || !sameSettings(settings, snapshot.settings)) {
+      throw new Error('The document changed. Download again to include your edits.');
+    }
+    return requestPdf(zip, signal);
+  });
+}));
 
 function fromWorker({ data }: MessageEvent<FromWorker>): void {
   switch (data.kind) {
@@ -654,9 +913,22 @@ function fromWorker({ data }: MessageEvent<FromWorker>): void {
       break;
     case 'pages': {
       loading.remove();
+      if (data.rev === rev) {
+        tablesRev = data.rev;
+        hasTables = !!data.hasTables;
+        fontNotice = data.fontNotice ?? '';
+        canRetryFonts = !!data.canRetryFonts;
+        editorFonts(data.scriptFonts);
+        const language = data.language ?? document.documentElement.lang;
+        if (editor.contentDOM.lang !== language) {
+          editor.contentDOM.lang = language;
+          $('pages').lang = language;
+        }
+      }
       pages.show(data.sizes, data.bitmaps);
       if (data.final && data.rev === rev) {
         referenced = data.images;
+        referencedRev = data.rev;
         showNotice();
         void lookInFolder().catch(() => {});
       }
@@ -684,7 +956,6 @@ function fromWorker({ data }: MessageEvent<FromWorker>): void {
       break;
     }
     case 'failed':
-      if (data.rev === pdfRequest) pdfRequest = null;
       last.failure = data.diagnostics[0] ?? 'Compile failed';
       drawOverlay();
       break;
@@ -693,7 +964,7 @@ function fromWorker({ data }: MessageEvent<FromWorker>): void {
       if (reason.kind === 'fonts') {
         // The reader has moved on to another theme since.
         if (data.theme !== settings.theme) break;
-        const name = themeOf(data.theme).label;
+        const name = THEME_OPTIONS[data.theme].label;
         last.themeFailure = `Could not download the ${name} fonts: ${reason.message}. Choose ${name} again to retry.`;
       } else {
         answered(reason.id);
@@ -721,13 +992,17 @@ function fromWorker({ data }: MessageEvent<FromWorker>): void {
       drawOverlay();
       break;
     }
+    case 'pdfFailed':
     case 'pdf':
-      if (data.rev !== pdfRequest) break;
-      pdfRequest = null;
-      download(pdfName(file.name), new Blob([data.bytes], { type: 'application/pdf' }));
+      if (data.id !== pdfRequest?.id) break;
+      if (data.kind === 'pdf') pdfRequest.resolve(data.bytes);
+      else pdfRequest.reject(new Error(data.message));
       break;
     case 'sourced':
-      if (data.id === clicked && data.offset !== null && !pages.selecting) jumpTo(editor, data.offset);
+      if (data.id === clicked?.id && clicked.revision === rev && data.offset !== null && !pages.selecting) {
+        jumpTo(editor, data.offset, clicked.phrase);
+      }
+      if (data.id === clicked?.id) clicked = undefined;
       break;
     case 'text':
       pages.showText(data.pages);
@@ -743,8 +1018,6 @@ function fromWorker({ data }: MessageEvent<FromWorker>): void {
   }
 }
 
-const loading = $('loading');
-const mb = (bytes: number) => (bytes / 1e6).toFixed(1);
 /** The first visit's download of the typesetter, which a fast connection finishes before it is worth showing. */
 function showLoading(loaded: number, total: number | null): void {
   if (!loading.isConnected || performance.now() < 400) return;

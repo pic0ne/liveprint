@@ -1,6 +1,5 @@
 import { Popover } from './popover';
-import { MARGINS, MARGINS_LABEL, type PageSettings, PAPER_LABEL, PAPERS, parseSettings, THEME_IDS, type ThemeId } from './settings';
-import { themeOf } from './typst/themes';
+import { MARGINS, MARGINS_LABEL, type PageSettings, PAPER_LABEL, PAPERS, parseSettings, THEME_IDS, THEME_OPTIONS, type ThemeId } from './settings';
 
 interface Option<K extends keyof PageSettings> {
   value: PageSettings[K];
@@ -12,12 +11,12 @@ type Group = { [K in keyof PageSettings]: { key: K; legend: string; options: Opt
 const GROUPS: Group[] = [
   { key: 'paper', legend: 'Paper', options: PAPERS.map((value) => ({ value, label: PAPER_LABEL[value] })) },
   { key: 'margins', legend: 'Margins', options: MARGINS.map((value) => ({ value, label: MARGINS_LABEL[value] })) },
-  { key: 'theme', legend: 'Theme', options: THEME_IDS.map((value) => ({ value, label: themeOf(value).label })) },
+  { key: 'theme', legend: 'Theme', options: THEME_IDS.map((value) => ({ value, label: THEME_OPTIONS[value].label })) },
 ];
 
 const faceFamily = (theme: ThemeId) => `liveprint theme ${theme}`;
 
-const settingsLabel = (s: PageSettings) => `${PAPER_LABEL[s.paper]} · ${MARGINS_LABEL[s.margins]} · ${themeOf(s.theme).label}`;
+const settingsLabel = (s: PageSettings) => `${PAPER_LABEL[s.paper]} · ${MARGINS_LABEL[s.margins]} · ${THEME_OPTIONS[s.theme].label}`;
 
 /** The names of the kept custom theme's files. */
 export interface CustomFiles {
@@ -133,7 +132,7 @@ export class SettingsMenu {
         const option = document.createElement('label');
         const input = Object.assign(document.createElement('input'), { type: 'radio', name: key, value });
         const text = Object.assign(document.createElement('span'), { textContent: label });
-        if (key === 'theme' && themeOf(value as ThemeId).face) text.style.fontFamily = `"${faceFamily(value as ThemeId)}", serif`;
+        if (key === 'theme' && THEME_OPTIONS[value as ThemeId].face) text.style.fontFamily = `"${faceFamily(value as ThemeId)}", serif`;
         option.append(input, text);
         return option;
       }),
@@ -144,6 +143,7 @@ export class SettingsMenu {
 
   #render(): void {
     this.#button.textContent = settingsLabel(this.#settings);
+    this.#button.setAttribute('aria-label', `Layout · ${this.#button.textContent}`);
     for (const input of this.#panel.querySelectorAll('input')) {
       input.checked = this.#settings[input.name as keyof PageSettings] === input.value;
       const loading = input.name === 'theme' && input.checked && this.#shownTheme !== null && input.value !== this.#shownTheme;
@@ -157,7 +157,7 @@ export class SettingsMenu {
     if (!this.#facesLoaded) {
       this.#facesLoaded = true;
       const rules = THEME_IDS.flatMap((id) => {
-        const { face } = themeOf(id);
+        const { face } = THEME_OPTIONS[id];
         return face ? [`@font-face { font-family: "${faceFamily(id)}"; src: url("${import.meta.env.BASE_URL}${face}"); font-display: swap; }`] : [];
       });
       document.head.append(Object.assign(document.createElement('style'), { textContent: rules.join('\n') }));

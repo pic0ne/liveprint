@@ -1,5 +1,5 @@
 import type { ImagePath } from '../images';
-import type { CustomRequest, LinkRequest, Rev, ToWorker, View } from '../protocol';
+import type { CustomRequest, LinkRequest, PdfRequest, ToWorker, View } from '../protocol';
 import type { PageSettings } from '../settings';
 
 export type Edit = Extract<ToWorker, { kind: 'edit' }>;
@@ -18,9 +18,9 @@ export interface MailboxHandlers {
   view(view: View): void;
   /** Gives the compiler each image's newest bytes, or takes it away for null. */
   images(updates: ImageUpdate[]): void;
-  pdf(rev: Rev): Promise<void>;
-  /** Answers one linking request. */
-  link(request: LinkRequest): Promise<void>;
+  pdf(request: PdfRequest): Promise<void>;
+  /** A long link pass can return its request to the queue when an edit or export arrives. */
+  link(request: LinkRequest, shouldDefer: () => Promise<boolean>): Promise<void | 'defer'>;
   /** Draws the next batch of dirty pages. False when there was none. */
   raster(): Promise<boolean>;
   /** Let queued messages land before the next job is picked, so a burst coalesces to its newest edit. */
@@ -43,11 +43,13 @@ export class Mailbox {
   #settings: PageSettings | null = null;
   #custom: CustomRequest | null = null;
   #pending: Edit | null = null;
+  /** No link, redraw or implicit recompile until the replacement's first edit. */
+  #opening = false;
   /** The newest edit compiled, which a settings change compiles again. */
   #last: Edit | null = null;
   #view: View | null = null;
   #images = new Map<ImagePath, ImageUpdate>();
-  #pdf: Rev | null = null;
+  #pdf: PdfRequest | null = null;
   readonly #links = new Map<LinkRequest['kind'], LinkRequest>();
   readonly #handlers: MailboxHandlers;
 
@@ -61,6 +63,11 @@ export class Mailbox {
 
   receive(message: ToWorker): void {
     switch (message.kind) {
+      case 'opening':
+        this.#opening = true;
+        this.#last = this.#pending = null;
+        this.#links.clear();
+        break;
       case 'settings':
         this.#settings = message.settings;
         break;
@@ -76,10 +83,11 @@ export class Mailbox {
         break;
       }
       case 'image':
+        this.#images.get(message.path)?.drawn?.close();
         this.#images.set(message.path, message);
         break;
       case 'pdf':
-        this.#pdf = message.rev;
+        this.#pdf = message;
         break;
       default:
         this.#links.set(message.kind, message);
@@ -121,15 +129,22 @@ export class Mailbox {
           this.#settings = null;
           if (await this.#handlers.settings(settings)) this.#pending ??= this.#last;
         } else if (edit) {
+          this.#opening = false;
           this.#pending = null;
           this.#last = edit;
           await this.#handlers.edit(edit);
         } else if (pdf !== null) {
           this.#pdf = null;
           await this.#handlers.pdf(pdf);
+        } else if (this.#opening) {
+          return;
         } else if (link) {
           this.#links.delete(link.kind);
-          await this.#handlers.link(link);
+          const result = await this.#handlers.link(link, async () => {
+            await this.#handlers.yieldToInbox();
+            return !!(this.#opening || this.#pending || this.#pdf || this.#images.size || this.#custom || this.#settings);
+          });
+          if (result === 'defer' && !this.#opening && !this.#links.has(link.kind)) this.#links.set(link.kind, link);
         } else if (!(await this.#handlers.raster())) {
           return;
         }

@@ -48,3 +48,62 @@
 
 #show table: set par(justify: false, first-line-indent: 0em)
 #show quote.where(block: true): set par(first-line-indent: 0em)
+
+// Avoid collisions when even a single token would overrun a cell. Keep grapheme clusters together.
+#let fit-cell(space, body) = {
+  show regex("\\S{4,}"): word => context {
+    let width = measure(word).width
+    if width <= space or space <= 0pt { word }
+    else if width < space * 1.15 { box(scale(x: space / width * 100%, reflow: true, word)) }
+    else {
+      let letters = word.text.clusters()
+      let count = calc.max(1, calc.floor(space / width * letters.len()))
+      letters.chunks(count).map(part => {
+        let line = part.join()
+        let used = measure(line).width
+        if used > space { box(scale(x: space / used * 100%, reflow: true, line)) } else { line }
+      }).join(linebreak())
+    }
+  }
+  body
+}
+
+// A rare long value can fit its final cell instead of reallocating the entire table's columns.
+#let fit-outlier(body) = layout(area => fit-cell(area.width, body))
+
+#let fit-table(samples, align: (), ..cells) = layout(area => context {
+  let n = samples.len()
+  let inset = if n < 7 { 4pt } else { 3pt }
+  let room = calc.max(1pt, area.width - 2 * inset * n)
+  let avg = room / n
+  let floor = calc.min(8.5pt, text.size) / text.size
+  // Protect single words first. Leave room for short amounts and cap the influence of a very long URL.
+  let words = samples.map(((head, token, full)) => calc.max(
+    1.75 * text.size, measure(text(weight: "bold", head)).width, measure(token).width,
+  ) + 0.6pt)
+  let minimum = words.map(word => calc.min(2.2 * avg, word))
+  // Distribute leftover space among cells which benefit from less wrapping.
+  let target = samples.zip(minimum).map(((sample, least)) => calc.max(least, measure(sample.last()).width + 0.6pt))
+  let ratio = calc.clamp(room / minimum.sum(), floor, 1)
+  let rest = room - minimum.sum() * ratio
+  let widths = if rest >= 0pt {
+    let growth = calc.min(1, rest / calc.max(0.1pt, (target.sum() - minimum.sum()) * ratio))
+    minimum.zip(target).map(((least, best)) => least * ratio + (best - least) * ratio * growth)
+  } else {
+    minimum.map(x => x * (room / minimum.sum()))
+  }
+  set text(size: ratio * 1em, overhang: false)
+  set par(leading: 0.48em, linebreaks: "simple")
+  // Most rows need no per-cell measurement. Only install a wrapping rule in columns at risk of overflow.
+  let wrap = words.zip(widths).map(((word, space)) => word * ratio > space + 0.1pt)
+  let cells = if wrap.any(yes => yes) {
+    cells.pos().enumerate().map(((i, body)) => {
+      let j = calc.rem(i, n)
+      if wrap.at(j) { fit-cell(widths.at(j), body) } else { body }
+    })
+  } else { cells.pos() }
+  table(
+    inset: (x: inset, y: 3pt), columns: widths.map(x => x + 2 * inset), align: align,
+    table.hline(), table.header(..cells.slice(0, n)), table.hline(), ..cells.slice(n), table.hline(),
+  )
+})

@@ -1,10 +1,12 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
 import { commonmarkLanguage, markdown } from '@codemirror/lang-markdown';
-import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { EditorState, StateEffect, StateField } from '@codemirror/state';
-import { Decoration, type DecorationSet, EditorView, highlightActiveLine, keymap, placeholder } from '@codemirror/view';
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language';
+import { type ChangeSet, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state';
+import { Decoration, type DecorationSet, EditorView, highlightActiveLine, keymap, placeholder, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
+import { rightToLeft } from './markdown/direction';
 import { markdownExtensions } from './markdown/parser';
+import { exactSelection, originalPositions, reviewPositions } from './reviewPositions';
 
 const highlight = HighlightStyle.define([
   { tag: tags.heading, fontWeight: '650' },
@@ -20,7 +22,7 @@ const highlight = HighlightStyle.define([
 const theme = EditorView.theme({
   '&': { height: '100%', backgroundColor: 'var(--editor)', color: 'var(--ink)' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': { fontFamily: '"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace', fontSize: '14px', lineHeight: '1.65' },
+  '.cm-scroller': { fontFamily: '"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace, var(--editor-fonts, monospace)', fontSize: '14px', lineHeight: '1.65' },
   '.cm-content': { padding: '28px 32px 40vh', maxWidth: '72ch', caretColor: 'var(--ink)' },
   '.cm-cursor': { borderLeftColor: 'var(--ink)', borderLeftWidth: '2px' },
   '.cm-placeholder': { color: 'var(--muted)' },
@@ -29,6 +31,27 @@ const theme = EditorView.theme({
   // The browser's own selection, since the editor does not draw one: in the scheme's tint, not the system blue.
   '.cm-content ::selection, .cm-content::selection': { backgroundColor: 'var(--selection)' },
 });
+
+const rtlLine = Decoration.line({ attributes: { dir: 'rtl' } });
+function directions(view: EditorView): DecorationSet {
+  const marks = [];
+  const { doc } = view.state;
+  for (const { from, to } of view.visibleRanges) {
+    for (let at = from; at <= to;) {
+      const line = doc.lineAt(at);
+      if (rightToLeft(line.text)) marks.push(rtlLine.range(line.from));
+      at = line.to + 1;
+    }
+  }
+  return Decoration.set(marks);
+}
+const bidi = ViewPlugin.fromClass(class {
+  decorations: DecorationSet;
+  constructor(view: EditorView) { this.decorations = directions(view); }
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged) this.decorations = directions(update.view);
+  }
+}, { decorations: (plugin) => plugin.decorations });
 
 /** The line a preview click landed on, marked for a moment. Alternating classes restart the fade on a repeat click. */
 const markJump = StateEffect.define<{ pos: number; mark: Decoration } | null>();
@@ -49,13 +72,22 @@ const jumpedLine = StateField.define<DecorationSet>({
 });
 
 /** Puts the cursor at `offset`, scrolls only if its line is out of sight, focuses the editor and marks the line. */
-export function jumpTo(view: EditorView, offset: number): void {
+export function jumpTo(view: EditorView, offset: number, phrase?: string): void {
   const pos = Math.min(Math.max(offset, 0), view.state.doc.length);
+  let anchor = pos, head = pos;
+  if (phrase) {
+    const line = view.state.doc.lineAt(pos);
+    const found = exactSelection(line.text, pos - line.from, phrase);
+    if (found !== undefined) {
+      anchor = line.from + found;
+      head = anchor + phrase.length;
+    }
+  }
   const at = view.coordsAtPos(pos);
   const box = view.scrollDOM.getBoundingClientRect();
   const hidden = !at || at.top < box.top || at.bottom > box.bottom;
   const mark = markJump.of({ pos, mark: JUMP_MARKS[jumps++ % 2]! });
-  view.dispatch({ selection: { anchor: pos }, effects: hidden ? [mark, EditorView.scrollIntoView(pos, { y: 'center' })] : [mark] });
+  view.dispatch({ selection: { anchor, head }, effects: hidden ? [mark, EditorView.scrollIntoView(pos, { y: 'center' })] : [mark] });
   view.focus();
   clearTimeout(unmark);
   unmark = window.setTimeout(() => view.dispatch({ effects: markJump.of(null) }), 600);
@@ -77,46 +109,70 @@ export function replaceText(view: EditorView, text: string): void {
 
 /**
  * `onCursor` runs on every change of the cursor or the text, since either can move where the cursor renders.
- * `onPasteFiles` gets pasted files instead of the editor, which would insert nothing or their names.
+ * Offer formatted clipboard content to the document reader outside of literal code and math.
  * `load` replaces the whole document, with a new undo history. It runs neither callback, so the caller passes the
  * new text on itself.
  */
 export function createEditor(
   parent: HTMLElement,
   doc: string,
-  onDocChange: (doc: string) => void,
+  onDocChange: (doc: string, changes: ChangeSet, positions?: Uint32Array) => void,
   onCursor: () => void,
-  onPasteFiles: (files: File[]) => void,
-): { view: EditorView; load: (doc: string) => void } {
+  onPaste: (data: DataTransfer, literal: boolean) => boolean,
+  positions?: Uint32Array,
+): { view: EditorView; load: (doc: string, positions?: Uint32Array) => void } {
+  let firstComposition = false;
   const extensions = [
     history(),
+    // Firefox can deliver the first edit *after* compositionend. CodeMirror then treats
+    // it as an ongoing composition and unconditionally joins the previous undo item,
+    // even if the user jumped to a different cell or pasted a whole document since.
+    EditorState.transactionFilter.of((tr) =>
+      firstComposition && tr.docChanged && tr.annotation(Transaction.userEvent) === 'input.type.compose'
+        ? [{ userEvent: 'input.type.compose.start' }, tr] : tr),
     keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
     markdown({ base: commonmarkLanguage, extensions: markdownExtensions }),
     syntaxHighlighting(highlight),
     EditorView.lineWrapping,
+    EditorView.perLineTextDirection.of(true),
+    bidi,
     theme,
-    placeholder('Write Markdown here, or drop a .md file'),
+    EditorView.contentAttributes.of({ 'aria-label': 'Markdown editor', tabindex: '0' }),
+    placeholder('Write Markdown here, or drop a document'),
     jumpedLine,
     highlightActiveLine(),
     // A dropped file is the app's to open or insert, instead of having its text inserted.
     EditorView.domEventHandlers({
+      compositionstart: () => { firstComposition = true; },
       drop: (e) => (e.dataTransfer?.files.length ?? 0) > 0,
-      paste: (e) => {
-        const files = [...(e.clipboardData?.files ?? [])];
-        if (files.length === 0) return false;
+      paste: (e, view) => {
+        if (!e.clipboardData) return false;
+        const { state } = view;
+        let literal = state.selection.ranges.length > 1;
+        const range = state.selection.main;
+        for (let node = syntaxTree(state).resolveInner(range.head, -1); ; ) {
+          if (node.from <= range.from && range.to <= node.to && (range.from > node.from || range.to < node.to) &&
+            /^(?:InlineCode|FencedCode|CodeBlock|InlineMath|BlockMath|FrontMatter)$/.test(node.name)) literal = true;
+          if (!node.parent) break;
+          node = node.parent;
+        }
+        if (!onPaste(e.clipboardData, literal)) return false;
         e.preventDefault();
-        onPasteFiles(files);
         return true;
       },
     }),
     EditorView.updateListener.of((update) => {
-      if (update.docChanged) onDocChange(update.state.doc.toString());
+      if (firstComposition && update.transactions.some((tr) => tr.docChanged && tr.isUserEvent('input.type.compose'))) {
+        firstComposition = false;
+      }
+      if (update.docChanged) onDocChange(update.state.doc.toString(), update.changes, update.state.field(originalPositions, false));
       if (update.docChanged || update.selectionSet) onCursor();
     }),
   ];
-  const view = new EditorView({ parent, doc, extensions });
-  const load = (text: string) => {
-    view.setState(EditorState.create({ doc: text, extensions }));
+  const view = new EditorView({ parent, doc, extensions: [extensions, reviewPositions(positions)] });
+  const load = (text: string, positions?: Uint32Array) => {
+    firstComposition = false;
+    view.setState(EditorState.create({ doc: text, extensions: [extensions, reviewPositions(positions)] }));
     view.scrollDOM.scrollTop = 0;
   };
   return { view, load };

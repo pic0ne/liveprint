@@ -1,16 +1,16 @@
 import { datetime, type FrontMatter, str } from '../convert/toTypst';
 import type { ImagePath } from '../images';
-import { type BuiltInTheme, MARGIN_MM, type PageSettings, type ThemeId } from '../settings';
+import { traditionalChinese } from '../markdown/language';
+import { type BuiltInTheme, MARGIN_MM, type PageSettings, THEME_OPTIONS, type ThemeId, type ThemeOption } from '../settings';
 import type { Diagnostic } from './compileMarkdown';
 import base from './base.typ?raw';
-import { FONT_FILES } from './files';
+import { FONT_FILES, MODERN_FONTS, PAPER_FONTS } from './files';
 import book from './themes/book.typ?raw';
 import modern from './themes/modern.typ?raw';
 import paper from './themes/paper.typ?raw';
 
 /** What the app knows of a theme, the custom one included: its name and the fonts it uses. */
-export interface Theme {
-  label: string;
+export interface Theme extends ThemeOption {
   /** Fonts under public/ the theme needs beyond the ones loaded at boot. */
   fonts: readonly string[];
   /**
@@ -18,8 +18,6 @@ export interface Theme {
    * A face the theme never uses can match a line's width by chance.
    */
   text: readonly string[];
-  /** A face under public/ that the settings menu sets the theme's name in. Null for the interface's own. */
-  face: string | null;
 }
 
 /** A theme liveprint ships: its prelude is one of src/typst/themes/. */
@@ -29,7 +27,7 @@ export interface BuiltIn extends Theme {
 
 export const THEMES: Record<BuiltInTheme, BuiltIn> = {
   book: {
-    label: 'Book',
+    ...THEME_OPTIONS.book,
     source: book,
     fonts: [],
     text: [
@@ -42,49 +40,29 @@ export const THEMES: Record<BuiltInTheme, BuiltIn> = {
       'fonts/DejaVuSansMono-Bold.ttf',
       'fonts/DejaVuSansMono-Oblique.ttf',
     ],
-    face: 'fonts/LibertinusSerif-Regular.otf',
   },
   paper: {
-    label: 'Paper',
+    ...THEME_OPTIONS.paper,
     source: paper,
-    fonts: ['fonts/NewCM10-Regular.otf', 'fonts/NewCM10-Italic.otf', 'fonts/NewCM10-Bold.otf', 'fonts/NewCM10-BoldItalic.otf'],
+    fonts: PAPER_FONTS,
     // Chrome rejects the CFF in NewCM10-Regular.otf and NewCM10-Italic.otf. The math font's upright Latin letters are
     // the same design, with the same advances, so it stands in for the regular face.
     text: [
-      'fonts/NewCM10-Regular.otf',
-      'fonts/NewCM10-Italic.otf',
-      'fonts/NewCM10-Bold.otf',
-      'fonts/NewCM10-BoldItalic.otf',
+      ...PAPER_FONTS,
       'fonts/NewCMMath-Regular.otf',
       'fonts/DejaVuSansMono.ttf',
       'fonts/DejaVuSansMono-Bold.ttf',
       'fonts/DejaVuSansMono-Oblique.ttf',
     ],
-    face: 'fonts/NewCMMath-Regular.otf',
   },
   modern: {
-    label: 'Modern',
+    ...THEME_OPTIONS.modern,
     source: modern,
-    fonts: [
-      'fonts/IBMPlexSans-Regular.otf',
-      'fonts/IBMPlexSans-Italic.otf',
-      'fonts/IBMPlexSans-Bold.otf',
-      'fonts/IBMPlexSans-BoldItalic.otf',
-      'fonts/IBMPlexSans-SemiBold.otf',
-      'fonts/IBMPlexMono-Regular.otf',
-      'fonts/IBMPlexMono-Italic.otf',
-    ],
+    fonts: MODERN_FONTS,
     text: [
-      'fonts/IBMPlexSans-Regular.otf',
-      'fonts/IBMPlexSans-Italic.otf',
-      'fonts/IBMPlexSans-Bold.otf',
-      'fonts/IBMPlexSans-BoldItalic.otf',
-      'fonts/IBMPlexSans-SemiBold.otf',
-      'fonts/IBMPlexMono-Regular.otf',
-      'fonts/IBMPlexMono-Italic.otf',
+      ...MODERN_FONTS,
       'fonts/NewCMMath-Regular.otf',
     ],
-    face: 'fonts/IBMPlexSans-Regular.otf',
   },
 };
 
@@ -92,10 +70,9 @@ const bundled = (fonts: (theme: BuiltIn) => readonly string[]) => [...new Set(Ob
 
 /** A prelude the user loads can set text in any bundled family, so it gets every theme's fonts and is measured against them all. */
 export const CUSTOM_THEME: Theme = {
-  label: 'Custom',
+  ...THEME_OPTIONS.custom,
   fonts: bundled((theme) => theme.fonts),
   text: [...new Set([...FONT_FILES, ...bundled((theme) => theme.fonts)])],
-  face: null,
 };
 
 export const themeOf = (id: ThemeId): Theme => (id === 'custom' ? CUSTOM_THEME : THEMES[id]);
@@ -127,7 +104,14 @@ function variables({ paper, margins }: PageSettings, front: FrontMatter | null, 
 function metadata(front: FrontMatter | null): string {
   if (!front) return '';
   const date = front.date === null ? [] : [`date: ${typeof front.date === 'string' ? 'none' : 'liveprint.date'}`];
-  return `#set document(${['title: liveprint.title', 'author: liveprint.authors', ...date].join(', ')})\n`;
+  // Typst records the first top-level language rule in the PDF catalog. Set it before any
+  // theme code so that generated labels and screen readers use the same language.
+  const locale = front.language && front.language !== 'und' ? new Intl.Locale(front.language) : null;
+  const region = locale?.region?.length === 2 ? `, region: ${str(locale.region)}` : '';
+  const language = locale?.language ? `#set text(lang: ${str(locale.language)}${region})\n` : '';
+  // Typst defaults to the Simplified Chinese heading for Hong Kong and script-only tags.
+  const outline = front.language && traditionalChinese(front.language) ? '#set outline(title: [目錄])\n' : '';
+  return language + outline + `#set document(${['title: liveprint.title', 'author: liveprint.authors', ...date].join(', ')})\n`;
 }
 
 /** The prelude up to the theme's own source. */

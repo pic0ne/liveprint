@@ -10,7 +10,7 @@ import { chromium, firefox, webkit } from 'playwright-core';
 import { preview, sleep, until } from './cdp.mjs';
 
 const { values: args } = parseArgs({ options: { browser: { type: 'string' } } });
-const BROWSERS = { chrome: () => chromium.launch({ executablePath: '/usr/bin/google-chrome' }), firefox: () => firefox.launch(), webkit: () => webkit.launch() };
+const BROWSERS = { chrome: () => chromium.launch({ executablePath: process.env.CHROME_PATH ?? '/usr/bin/google-chrome' }), firefox: () => firefox.launch(), webkit: () => webkit.launch() };
 const J = JSON.stringify;
 
 const WATCH_WORKER = `

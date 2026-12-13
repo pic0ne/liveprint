@@ -14,6 +14,7 @@ interface PageView {
   canvas: HTMLCanvasElement;
   /** The page's text, transparent over the canvas, for selecting and copying. */
   text: HTMLElement;
+  size?: PageSize;
 }
 
 /**
@@ -34,6 +35,7 @@ export class Pages {
   #handsOffUntil = 0;
   #reported = '';
   #frame = 0;
+  #textFrame = 0;
   /** Text waiting for its page's layer, by page, while the layers are hidden. */
   readonly #pendingText = new Map<number, TextPage>();
 
@@ -69,10 +71,10 @@ export class Pages {
     return !!selection && !selection.isCollapsed && this.#scroller.contains(selection.anchorNode);
   }
 
-  /** Sets the text of the pages that changed, at once while the layers show, or else when they next show. */
+  /** Queue the text of changed pages while hidden, update visible ones immediately while reading. */
   showText(pages: TextPage[]): void {
     for (const page of pages) this.#pendingText.set(page.index, page);
-    if (this.#scroller.classList.contains('reading')) this.#fillLayers();
+    if (!this.#textFrame && this.#scroller.classList.contains('reading')) this.#fillLayers();
   }
 
   /** The mark over the cursor's line, or the image it is in, while the page shows one. */
@@ -93,11 +95,31 @@ export class Pages {
   }
 
   #fillLayers(): void {
-    for (const [index, page] of this.#pendingText) {
+    if (!this.#pendingText.size) return;
+    const fill = (index: number) => {
+      const page = this.#pendingText.get(index);
+      if (!page) return;
       const view = this.#pages[index];
       if (view) fillLayer(view.text, page);
+      this.#pendingText.delete(index);
+    };
+    if (this.#pages.length <= 16) {
+      for (const index of this.#pendingText.keys()) fill(index);
+      return;
     }
-    this.#pendingText.clear();
+    // Let a pointer-down select the text under it immediately. Preparing the rest of a
+    // book for search and cross-page selection must not monopolize that pointer event.
+    const { first, last } = this.#visible();
+    const until = performance.now() + 4;
+    for (let i = first; i <= last; i++) fill(i);
+    for (const index of this.#pendingText.keys()) {
+      if (performance.now() >= until) break;
+      fill(index);
+    }
+    if (this.#pendingText.size) this.#textFrame ||= requestAnimationFrame(() => {
+      this.#textFrame = 0;
+      if (this.#scroller.classList.contains('reading')) this.#fillLayers();
+    });
   }
 
   /**
@@ -160,11 +182,23 @@ export class Pages {
     while (this.#pages.length < sizes.length) {
       const root = this.#scroller.appendChild(Object.assign(document.createElement('div'), { className: 'page' }));
       const canvas = root.appendChild(document.createElement('canvas'));
+      canvas.width = canvas.height = 0;
       const text = root.appendChild(Object.assign(document.createElement('div'), { className: 'text-layer' }));
       this.#pages.push({ root, canvas, text });
     }
-    for (const extra of this.#pages.splice(sizes.length)) extra.root.remove();
-    sizes.forEach(({ width, height }, i) => (this.#pages[i]!.root.style.aspectRatio = `${width} / ${height}`));
+    for (const extra of this.#pages.splice(sizes.length)) {
+      extra.canvas.width = extra.canvas.height = 0;
+      extra.root.remove();
+    }
+    for (const index of this.#pendingText.keys()) if (index >= sizes.length) this.#pendingText.delete(index);
+    sizes.forEach((size, i) => {
+      const view = this.#pages[i]!;
+      if (size.width !== view.size?.width || size.height !== view.size.height) {
+        view.root.style.aspectRatio = `${size.width} / ${size.height}`;
+      }
+      if (size.deferred && view.canvas.width) view.canvas.width = view.canvas.height = 0;
+      view.size = size;
+    });
     for (const { index, bitmap } of bitmaps) {
       const { canvas } = this.#pages[index]!;
       if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) Object.assign(canvas, { width: bitmap.width, height: bitmap.height });
@@ -201,7 +235,15 @@ export class Pages {
   #visible(): PageRange {
     const top = this.#scroller.scrollTop;
     const bottom = top + this.#scroller.clientHeight;
-    const seen = this.#pages.flatMap(({ root }, i) => (root.offsetTop < bottom && root.offsetTop + root.offsetHeight > top ? [i] : []));
-    return { first: seen[0] ?? 0, last: seen[seen.length - 1] ?? 0 };
+    let first = 0, end = this.#pages.length;
+    while (first < end) {
+      const mid = (first + end) >>> 1, { root } = this.#pages[mid]!;
+      if (root.offsetTop + root.offsetHeight <= top) first = mid + 1;
+      else end = mid;
+    }
+    if (first === this.#pages.length) first = Math.max(0, first - 1);
+    let last = first;
+    while (last + 1 < this.#pages.length && this.#pages[last + 1]!.root.offsetTop < bottom) last++;
+    return { first, last };
   }
 }

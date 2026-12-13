@@ -118,6 +118,7 @@ await page.send('Page.addScriptToEvaluateOnNewDocument', {
     window.Worker = class extends Worker {
       constructor(...args) {
         super(...args);
+        if (args[1]?.name !== 'liveprint-compiler') return;
         window.__worker = this;
         const post = this.postMessage.bind(this);
         this.postMessage = (message, transfer) => {

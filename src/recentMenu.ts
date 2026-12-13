@@ -12,12 +12,22 @@ export class RecentMenu {
   readonly #list: () => Promise<Recent[]>;
   readonly #rows = new WeakMap<Element, Recent>();
 
-  constructor(root: HTMLElement, list: () => Promise<Recent[]>, onOpen: (recent: Recent) => void) {
+  constructor(
+    root: HTMLElement, list: () => Promise<Recent[]>, onOpen: (recent: Recent) => void, onOffline: () => void, onManage?: () => void,
+  ) {
     const button = root.querySelector<HTMLButtonElement>('.recent-toggle')!;
     this.#panel = root.querySelector('.recent-panel')!;
     this.#list = list;
-    const popover = new Popover(root, button, this.#panel, () => this.#fill());
+    const popover = new Popover(root, button, this.#panel, () => this.#fill(!!onManage));
     this.#panel.addEventListener('click', (e) => {
+      const action = (e.target as Element).closest('.offline-tools') ? onOffline :
+        (e.target as Element).closest('.manage-copies') ? onManage : null;
+      if (action) {
+        popover.close();
+        button.focus();
+        action();
+        return;
+      }
       const row = (e.target as Element).closest('.recent-row');
       const recent = row && this.#rows.get(row);
       if (!recent || recent.elsewhere) return;
@@ -36,17 +46,25 @@ export class RecentMenu {
   }
 
   /** Lists the documents and returns the first one that opens, or else the first line. */
-  async #fill(): Promise<HTMLElement | null> {
+  async #fill(manage: boolean): Promise<HTMLElement | null> {
     let lines: HTMLElement[];
     try {
       const now = Date.now();
       lines = (await this.#list()).map((recent) => this.#row(recent, now));
       if (lines.length === 0) lines = [this.#line('No other documents are kept in this browser.')];
+      if (manage) lines.push(this.#action('manage-copies', 'Manage local copies…'));
     } catch (error) {
       lines = [this.#line(`Could not read the kept documents: ${error instanceof Error ? error.message : String(error)}`)];
     }
+    lines.push(this.#action('offline-tools', 'Offline tools…'));
     this.#panel.replaceChildren(...lines);
     return lines.find((line) => !line.hasAttribute('aria-disabled')) ?? lines[0]!;
+  }
+
+  #action(className: string, textContent: string): HTMLButtonElement {
+    const action = Object.assign(document.createElement('button'), { type: 'button', tabIndex: -1, className, textContent });
+    action.setAttribute('role', 'menuitem');
+    return action;
   }
 
   #row(recent: Recent, now: number): HTMLButtonElement {
@@ -64,7 +82,13 @@ export class RecentMenu {
         title: new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(recent.keptAt),
       });
     }
-    row.append(span('recent-name', recent.name), when, span('recent-preview', recent.preview));
+    row.append(span('recent-name', recent.name), when);
+    const detail = [
+      recent.edited && 'Unsaved edits', recent.checked && `${recent.checked} checked`,
+      recent.originalName && `From ${recent.originalName}`,
+    ].filter(Boolean).join(' · ');
+    if (detail) row.append(span('recent-detail', detail));
+    row.append(span('recent-preview', recent.preview));
     this.#rows.set(row, recent);
     return row;
   }
