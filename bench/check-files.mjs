@@ -550,7 +550,16 @@ await evaluate(`new Promise((resolve) => {
   };
 })`);
 dialogs.length = 0;
-await evaluate(`${ROW('Tab B.')}.click()`);
+// Check in the same task as the click. A later compile, progress notice or
+// completed read can redraw the overlay and hide an otherwise stale error.
+const retry = await evaluate(`(() => {
+  ${ROW('Tab B.')}.click();
+  return {
+    busy: document.querySelector('.actions').getAttribute('aria-busy') === 'true',
+    failure: document.querySelector('#overlay .failure')?.textContent,
+  };
+})()`);
+check('retrying clears the previous open error while the new read is still blocked', retry.busy && !retry.failure, retry);
 await sleep(200);
 await evaluate(`(() => {
   const v = ${view};

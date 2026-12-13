@@ -585,7 +585,10 @@ function fileBusy(value: boolean): void {
 async function fileAction(verb: string, action: () => Promise<void>): Promise<void> {
   if (busy) return;
   fileBusy(true);
-  last.fileFailure = '';
+  if (last.fileFailure) {
+    last.fileFailure = '';
+    drawOverlay();
+  }
   const progress = setTimeout(() => {
     if (document.querySelector('dialog[open]') || verb.startsWith('paste ')) return;
     activity = verb.startsWith('download ') ? 'Preparing PDF…'
